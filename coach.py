@@ -27,7 +27,8 @@ COLS = 'LDUR'
 SYSTEM = (
     "You are a friendly dance-game coach for a 4-panel arcade DDR-style game played on a dance pad. "
     "Judging uses arcade DDR windows: Marvelous within 16.7 ms, Perfect 33.3 ms, Great 91.7 ms, Good 141.7 ms, "
-    "otherwise Miss. Offsets are step time minus arrow time, so positive means late. "
+    "otherwise Miss. Every timing in the summary is written out as 'N ms early' (stepped before the arrow, "
+    "shown as FAST) or 'N ms late' (after it, SLOW); repeat those words exactly and never swap them. "
     "The game's global timing offset has already been calibrated; never tell the player to change offsets or "
     "settings, coach their stepping instead. Base every point on the numbers given and do not invent details. "
     "Reply in plain text with at most 3 short numbered tips (about 120 words total), most useful first. "
@@ -49,6 +50,14 @@ def load_config():
 
 # ---------------------------------------------------------------------------- summary of a run
 
+def _said(ms):
+    """A timing in words. Small local models flipped signed numbers ('late (-57ms)'), so spell it out."""
+    ms = round(ms)
+    if abs(ms) < 3:
+        return 'on time'
+    return '%d ms %s' % (abs(ms), 'early' if ms < 0 else 'late')
+
+
 def summarize(res, history):
     """Compact, model-friendly description of one run. `history` = earlier run dicts for this chart."""
     song, chart = res['song'], res['chart']
@@ -67,11 +76,11 @@ def summarize(res, history):
                    'miss': c['miss'], 'freeze_ok': c['ok'], 'freeze_ng': c['ng'], 'fast': res['fast'], 'slow': res['slow']},
     }
     if offs:
-        out['timing_ms'] = {'median': round(statistics.median(offs)), 'spread_stdev': round(statistics.pstdev(offs)),
-                            'within_33ms_pct': round(100 * sum(1 for o in offs if abs(o) <= 33.3) / len(offs))}
+        out['timing'] = {'median': _said(statistics.median(offs)), 'spread_stdev_ms': round(statistics.pstdev(offs)),
+                         'within_33ms_pct': round(100 * sum(1 for o in offs if abs(o) <= 33.3) / len(offs))}
         n = len(offs)
-        out['timing_ms']['median_by_fifth_of_song'] = [round(statistics.median(offs[i * n // 5:(i + 1) * n // 5] or [0]))
-                                                       for i in range(5)]
+        out['timing']['median_by_fifth_of_song'] = [_said(statistics.median(offs[i * n // 5:(i + 1) * n // 5] or [0]))
+                                                    for i in range(5)]
     # timing by rhythm and by panel, from raw presses matched to the nearest arrow in that column
     events = res.get('events') or []
     by_quant, by_col = {}, {}
@@ -82,8 +91,8 @@ def summarize(res, history):
             d = (t - nn.time) * 1000
             by_quant.setdefault({4: '4ths', 8: '8ths', 12: '12ths', 16: '16ths'}.get(nn.quant, 'finer'), []).append(d)
             by_col.setdefault(COLS[col], []).append(d)
-    out['median_ms_by_rhythm'] = {k: [round(statistics.median(v)), len(v)] for k, v in by_quant.items()}
-    out['median_ms_by_panel'] = {k: [round(statistics.median(v)), len(v)] for k, v in by_col.items()}
+    out['median_by_rhythm'] = {k: {'median': _said(statistics.median(v)), 'steps': len(v)} for k, v in by_quant.items()}
+    out['median_by_panel'] = {k: {'median': _said(statistics.median(v)), 'steps': len(v)} for k, v in by_col.items()}
     # where the misses clustered, with the arrows around them
     missed = [nn for nn in notes if not any(col == nn.col and abs(t - nn.time) <= 0.1417 for t, col in events)]
     clusters = []
@@ -105,7 +114,7 @@ def summarize(res, history):
     out['legend'] = "arrows_there: L/D/U/R per arrow; '8' after a letter = 8th note, '+' = finer than 8th"
     if history:
         out['earlier_runs_on_this_chart'] = [{'date': h.get('time', '')[:10], 'score': h.get('score'), 'grade': h.get('grade'),
-                                              'median_ms': (h.get('timing') or {}).get('median_ms'),
+                                              'median': _said((h.get('timing') or {}).get('median_ms') or 0),
                                               'spread_ms': (h.get('timing') or {}).get('stdev_ms'),
                                               'miss': (h.get('counts') or {}).get('miss')} for h in history[-5:]]
     return out

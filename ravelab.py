@@ -35,7 +35,7 @@ from gameplay import GRADES, Gameplay  # noqa: E402
 from gfx import COLORS, u  # noqa: E402
 from select_screen import SelectScreen  # noqa: E402
 
-VERSION = '1.0.0'
+VERSION = '1.1.0'
 ARROW_KEYS = {pygame.K_LEFT: 'left', pygame.K_DOWN: 'down', pygame.K_UP: 'up', pygame.K_RIGHT: 'right',
               pygame.K_KP4: 'left', pygame.K_KP2: 'down', pygame.K_KP8: 'up', pygame.K_KP6: 'right',
               pygame.K_RETURN: 'start', pygame.K_KP_ENTER: 'start', pygame.K_ESCAPE: 'back', pygame.K_BACKSPACE: 'back'}
@@ -50,12 +50,11 @@ class ResultsScreen:
         self.app = app
         self.res = res
         song, chart = res['song'], res['chart']
-        detail = {k: v for k, v in res.items() if k not in ('song', 'chart')}
-        detail.update(rel=song.rel, title=song.title, diff=chart.diff, meter=chart.meter, desc=chart.desc,
-                      time=time.strftime('%Y-%m-%d %H:%M:%S'),
-                      settings={k: app.cfg.values[k] for k in app.cfg.values if k.startswith(('win_', 'audio', 'visual', 'hold', 'life', 'target', 'scroll', 'auto_sync'))})
+        detail = app._run_detail(res)
         if res['autoplay']:
             self.is_best, self.prev = False, None
+            if app.lab_return is not None and not res.get('autoplayed'):
+                app.scores.save_partial_run(song.rel, detail)     # Lab playtest from a measure: kept for the assistant
         else:
             self.is_best, self.prev = app.scores.record(song.rel, chart.key, res, detail)
         t = res['timing']
@@ -426,6 +425,14 @@ class App:
             return '%d songs' % len(self.library.by_rel)
         return ''
 
+    def _run_detail(self, res, partial=False):
+        song, chart = res['song'], res['chart']
+        detail = {k: v for k, v in res.items() if k not in ('song', 'chart')}
+        detail.update(rel=song.rel, title=song.title, diff=chart.diff, meter=chart.meter, desc=chart.desc,
+                      time=time.strftime('%Y-%m-%d %H:%M:%S'), partial=partial,
+                      settings={k: self.cfg.values[k] for k in self.cfg.values if k.startswith(('win_', 'audio', 'visual', 'hold', 'life', 'target', 'scroll', 'auto_sync'))})
+        return detail
+
     def context(self):
         ctx = {'screen': self.screen_obj.name, 'player': self.profile.name}
         if isinstance(self.screen_obj, Gameplay):
@@ -437,6 +444,11 @@ class App:
         elif isinstance(self.screen_obj, ResultsScreen):
             r = self.screen_obj.res
             ctx.update(song=r['song'].rel, chart='%s %d' % (r['chart'].diff, r['chart'].meter), score=r['score'])
+        elif self.screen_obj.name == 'lab' and getattr(self.screen_obj, 'project', None) is not None:
+            ed = self.screen_obj
+            c = ed.chart()
+            ctx.update(song=ed.project.rel, chart='%s %d' % (ed.diff, c.meter if c else 0),
+                       measure=ed.cursor // 192 + 1, song_time=round(ed.project.time_of_tick(ed.cursor), 2))
         return ctx
 
     # ---------------------------------------------------------- screens
@@ -448,7 +460,10 @@ class App:
             self.toast('Could not read that song')
             return
         song.orig_timing = song.timing        # backgrounds follow the music, not the sync-corrected chart
-        song.sync_ms = self.sync.correction_ms(entry, compute_now=True) if self.cfg.auto_sync else 0
+        # Lab songs: the editor owns the timing (its grid check shows the same measurement and can apply it), so a
+        # song plays the same from the list and from the editor; auto-sync only corrects other people's simfiles
+        lab = entry.get('group') == paths.LAB_GROUP or entry['rel'].startswith(paths.LAB_GROUP + '/')
+        song.sync_ms = self.sync.correction_ms(entry, compute_now=True) if self.cfg.auto_sync and not lab else 0
         if song.sync_ms:
             # the music is ahead of (lag < 0) or behind the chart: move every note by that much
             shift = song.sync_ms / 1000.0
@@ -514,10 +529,20 @@ class App:
     def to_select(self):
         if self.lab_return is not None:
             editor, self.lab_return = self.lab_return, None
+            stopped = None
+            if isinstance(self.screen_obj, Gameplay):          # quit mid-song: keep the run for the assistant
+                g = self.screen_obj
+                stopped = g.now()
+                try:
+                    res = g.result()
+                    if any(s[1] != 'unplayed' for s in res['steps']):
+                        self.scores.save_partial_run(g.song.rel, self._run_detail(res, partial=True))
+                except Exception as e:
+                    print('could not keep the partial playtest:', e)
             self.leave_screen()
             pygame.mixer.music.fadeout(300)
             self.screen_obj = editor
-            editor.resume()
+            editor.resume(stopped)
             return
         self.leave_screen()
         pygame.mixer.music.fadeout(300)

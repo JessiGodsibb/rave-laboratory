@@ -25,7 +25,17 @@ Suggestions are welcome there too.
 - One read speed for every song. The multiplier is worked out from each song's dominant BPM, not its highest, so a
   BPM spike or a slowdown gimmick does not change how the rest of the song scrolls. Constant and fixed-multiplier
   modes are there too.
-- Freeze arrows pin to the receptor once you hit the head and survive a brief lift (350 ms grace) and sensor flicker
+- The playfield matches DDR World, measured from footage: step zone 16% down the screen, arrows an eighth of the
+  screen high, judgment just under the step zone with the combo count mid-lane, and DDR's 1x (one beat of scroll =
+  100 px on a 720-line screen), so a read speed here is the same number as DDR World's SPEED.
+- Speed changes scroll as charted, like the cabinet. As in DDR World, a red line with raised markers scrolls in
+  where the arrows speed up and a blue one with lowered markers where they slow down (only for changes that last
+  a beat or more; quick stutters are unmarked, as on the cabinet), and the BPM and SPEED
+  readouts follow every change. A per-player practice option, Speed > Half/double BPM sections > *steady*, scrolls
+  parts charted at half or double the main BPM at the normal speed instead.
+- Each hit flashes the step zone like DDR World: the arrow lights up in the judgment's colour with a burst of
+  glints for about 110 ms, and the judgment appears at full size at once.
+- Freeze arrows pin to the receptor once you hit the head and survive a brief lift (500 ms grace, for pads whose sensors drop a resting foot) and sensor flicker
   (a release-and-press within 30 ms counts as held). Failed freezes scroll away from where they failed.
 - Warps, negative stops, negative BPMs, delays and DWI 24th notes are read correctly, so charts stay with the music
   to the end.
@@ -45,8 +55,9 @@ Suggestions are welcome there too.
   the current BPM, the sounding note and the song's key.
 - A step timing meter at the bottom of the screen: a tick for every step, early to the left, late to the right, and
   a running average in milliseconds.
-- Measure lines with measure numbers, 8th-note lines, receptors and arrows that flash on the beat, and a glow on a
-  receptor during the last beat before its next arrow.
+- Measure lines with measure numbers, 8th-note lines, receptors and arrows that flash on the beat, and a green step
+  cue: a receptor glows green during the last beat before its next arrow, and the arrow sweeps green over its last
+  half beat, brightest when it should be stepped.
 - Every run is logged to `data/profiles/<player>/runs/` with the offset of every step and every press and release,
   and the results screen shows a timing histogram, median, mean, spread, FAST/SLOW counts and an offset suggestion.
 - Song length is measured from the audio (with an ffmpeg fallback when the tags are wrong) and shown in the song
@@ -172,6 +183,61 @@ Lab mode (Who's playing? > Lab mode): drop a song or music video on the window. 
 chat, or edit with the mouse: click to place an arrow, drag down for a freeze, right-click to delete, double-click to
 change type. Press P to playtest from the cursor. Saved charts appear in the song list and in OutFox.
 
+The Generate button (and the assistant's "generate") works without any AI provider:
+
+- **Where steps go**: the step placement model from Dance Dance Convolution scores every 16th note, and weights
+  fitted on 915 official DDR songs combine that with the beat and loudness. On songs it wasn't fitted on, it
+  matches the real chart's steps better than the first version at every level (F1 0.731 vs 0.673).
+- **Which arrows**: the first time Lab mode opens it reads the official charts in your own Songs folder (groups named
+  DDR... or Dance Dance Revolution..., about 20 seconds in the background) and picks arrows the way those charts
+  move at each level. The counts stay in `data/lab-patterns.npz`. Without official charts it uses every pad chart
+  you have; without any it falls back to built-in weights.
+- **Density, jumps, freezes, jacks, repeats** follow the medians of official charts at each level.
+- **The chat assistant** gets the same level targets with every message (steps per measure at your song's tempo,
+  jumps, freezes, jacks) plus three 4-measure excerpts from official charts in your library at that level and a
+  similar tempo, as style references. They go to whichever AI provider you use, along with the rest of the chart.
+
+`python labtrain.py` checks all of this against the official charts in your own library and refits it (see the top
+of labtrain.py).
+
+In the editor:
+
+- **Lyrics**: each song's timed lyrics are shown on the beat ruler and given to the assistant, so it can place steps
+  on words and chants. They come from an `.lrc` file in the song folder, lyrics in the song file, or
+  [LRCLIB](https://lrclib.net) (sends only artist, title and length; kept as `lyrics.lrc`, which you can edit).
+  F1 > Lab > Timed lyrics turns the lookup off.
+- **Held notes** (green bars on the ruler) are where freezes fit; the generator uses them too.
+- **Record (R)**: after a count-in the song plays and every step on the pad becomes an arrow; hold a panel for a
+  freeze. **F** then keeps what you stepped, copies it to every place that part of the song comes back and fills the
+  empty measures in the same style (Shift+F refills every measure you didn't record).
+- **Shift+click** selects from the cursor to the click (on the beat ruler: whole measures). **Ctrl+Shift+V** pastes
+  the copied arrows at every repeat of where they came from: the same lyric line sung again, or measures that sound
+  alike.
+- **Patterns**: the side panel counts stairs, candles, crossovers, jacks and freeze taps, and red marks show arrows
+  official charts avoid at that level (doublesteps; crossovers below 8), from DDR charting guides.
+- Space stops where the music is (Shift+Space goes back); quitting a playtest puts the cursor where you stopped.
+- The assistant also reads your F2 notes for the song and your last playtest of it, measure by measure.
+
+Timing, and why it stays on the music:
+
+- The beat grid comes from a detector checked against 233 official DDR songs (`python labtrain.py grid`): the
+  whole grid (beat, off-beat and downbeat) is right on 77% of them, half-beat mistakes are down to 3%. When it is
+  wrong, the side panel's **grid ±½ beat** and **bar < >** buttons move the grid while arrows you recorded stay on
+  the music.
+- The rhythm the generator and the assistant read is re-read every time the BPM, offset or a grid break changes
+  (it takes a few hundredths of a second from a cache in `data/lab-cache`), so a chart can no longer be generated on
+  a grid that belongs to another offset.
+- **Chart vs music** in the side panel measures the chart's beats against the audio's onsets, like the song list's
+  auto-sync does. "Align chart to music" applies exactly that measurement. The assistant gets the same line
+  (GRID CHECK), your usual timing from your other runs (PLAYER TIMING), and may only move the grid by whole
+  fractions of a beat you asked for or by the measured amount; it cannot set an offset in milliseconds.
+- **Grid breaks**: songs whose beat grid moves part-way (a mashup, an edited gap) get a hint in the side panel and
+  in the assistant's GRID CHECK. "Grid break at cursor" (or the assistant's split_grid) puts a STOP or WARP in the
+  chart there, so the arrows after it stay on the beat.
+- Audio pulled out of a video is restamped to start at 0 (older imports are fixed when the project opens), because
+  pygame seeks such files 42 ms early when playing from the middle of the song.
+- A Lab song plays with the same timing from the song list and from the editor.
+
 ## Command line
 
 | Switch | Effect |
@@ -191,7 +257,8 @@ ravelab.py and *.py       the game; edit them and the changes run next launch
 runtime/                  the bundled Python (packaged version only)
 data/                     made on first run: settings, players, caches, design-notes.jsonl (F2), crash.log
 docs/                     PADS.md, BUILDING.md
-data-static/              DDR groove radar table, from the Project STARLiGHT theme
+data-static/              DDR groove radar table, from the Project STARLiGHT theme; Lab step placement weights
+                          (ddc_placement.npz from ddc_onset, MIT; lab_placement.json from labtrain.py)
 ```
 
 Delete `data/library-cache.json` to re-index; delete `data/` to reset everything.
@@ -213,6 +280,10 @@ build kept for comparison. Both are described in [docs/BUILDING.md](docs/BUILDIN
 ## Thanks
 
 Project OutFox and StepMania, for the engine, formats and song ecosystem this sits on top of. The Project STARLiGHT
-theme for the Sensory rating formula and the groove radar data. pygame-ce, numpy, mutagen and imageio-ffmpeg.
+theme for the Sensory rating formula and the groove radar data. Chris Donahue, Zachary Lipton and Julian McAuley for
+[Dance Dance Convolution](https://arxiv.org/abs/1703.06891) and its step placement model
+([ddc_onset](https://github.com/chrisdonahue/ddc_onset)). [LRCLIB](https://lrclib.net) for synced lyrics. The DDR
+and StepMania charting guides on Zenius-I-vanisher, ddrcommunity.com and ITC for pattern definitions.
+pygame-ce, numpy, mutagen and imageio-ffmpeg.
 
 Not affiliated with Konami, Project OutFox or StepManiaX. MIT licensed.

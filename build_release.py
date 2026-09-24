@@ -49,10 +49,10 @@ TARGETS = {
 }
 
 # what goes into every package: the game itself
-GAME_FILES = sorted(f for f in os.listdir(HERE) if f.endswith('.py') and f != 'build_release.py') + \
+GAME_FILES = sorted(f for f in os.listdir(HERE) if f.endswith('.py') and f not in ('build_release.py', 'labtrain.py')) + \
     ['README.md', 'requirements.txt', 'Rave Laboratory.ico', 'Rave Laboratory.png']
 GAME_DIRS = ['docs', 'data-static']
-SOURCE_EXTRA = ['build_release.py', 'Rave Laboratory.pyw', 'Rave Laboratory.command', 'Rave Laboratory.sh',
+SOURCE_EXTRA = ['build_release.py', 'labtrain.py', 'Rave Laboratory.pyw', 'Rave Laboratory.command', 'Rave Laboratory.sh',
                 'Play Rave Laboratory (console).bat', 'RUBRIC.md', '.gitignore']
 
 SITECUSTOMIZE = '''"""Startup hook for the bundled Python (imported by "import site" in python311._pth).

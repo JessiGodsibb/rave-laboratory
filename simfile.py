@@ -159,6 +159,56 @@ class Timing:
         vals = [v for _, v in self.bpms if 0 < v < 2000]
         return (min(vals), max(vals)) if vals else (120.0, 120.0)
 
+    def steady_copy(self, main_bpm):
+        """A copy for drawing only, where sections charted at 1/4, 1/2, 2x or 4x the main BPM are renumbered
+        at the main BPM. DDR charts use those as scroll gimmicks while the music keeps its tempo (Battle
+        Against a True Hero: a 75 BPM intro and bridge over 150 BPM music), so the arrows crawl or race
+        against the music. Seconds are unchanged, so judging is unaffected; only the beat numbering moves,
+        which the scroll, beat lines, flashes and arrow colours follow. A section is left alone unless it
+        spans whole beats both as charted and at the main BPM, so the beat grid after it stays in phase.
+        Returns (timing, [(start_beat, end_beat), ...] of the sections changed, in chart beats)."""
+        def scale_of(bpm, span):
+            if bpm <= 0 or main_bpm <= 0:
+                return 1.0
+            r = bpm / main_bpm
+            if not any(abs(r - k) <= 0.01 * k for k in (0.25, 0.5, 2.0, 4.0)):
+                return 1.0
+            if span == float('inf'):
+                return main_bpm / bpm
+            beats = span * main_bpm / bpm
+            whole = beats >= 0.99 and abs(beats - round(beats)) < 0.02 and abs(span - round(span)) < 0.02
+            return main_bpm / bpm if whole else 1.0
+
+        # the BPM sections (between tempo changes) decide the scale; stops/warps inside keep it
+        bounds = [b for b, _ in self.bpms] + [float('inf')]
+        scales = [scale_of(v, bounds[i + 1] - b) for i, (b, v) in enumerate(self.bpms)]
+        changed = [(b, bounds[i + 1]) for i, (b, _) in enumerate(self.bpms) if scales[i] != 1.0]
+        if not changed:
+            return self, []
+
+        def scale_at(beat):
+            k = 0
+            while k + 1 < len(self.bpms) and self.bpms[k + 1][0] <= beat + 1e-9:
+                k += 1
+            return scales[k]
+
+        pieces, db = [], 0.0
+        for i, (b, t, bpm) in enumerate(self.pieces):
+            k = scale_at(b)
+            pieces.append((db, t, bpm * k))
+            if i + 1 < len(self.pieces):
+                nb = self.pieces[i + 1][0]
+                db += (nb - b) * (k if bpm else scale_at(nb))    # a warp jumps at the next section's scale
+        out = Timing.__new__(Timing)
+        out.offset, out.stops, out.delays, out.warps = self.offset, [], [], []
+        out.pieces = pieces
+        out.bpms = []
+        for b, _, bpm in pieces:
+            if bpm and (not out.bpms or abs(out.bpms[-1][1] - bpm) > 1e-6):
+                out.bpms.append((b, bpm))
+        out.bpms = out.bpms or [(0.0, main_bpm)]
+        return out, changed
+
 
 # ---------------------------------------------------------------- helpers
 

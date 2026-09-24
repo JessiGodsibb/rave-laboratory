@@ -27,13 +27,17 @@ FIELDS = [
     ('multiplier', 1.0, 'Speed', 'Fixed multiplier', 0.25, 0.25, 8.0, 'Used by multiplier mode. OutFox with no speed mod = 1.0.'),
     ('mult_step', 0.05, 'Speed', 'Multiplier rounding', [0.05, 0.25, 0.5], None, None,
      '0.05 keeps every song within 2% of the read speed. Arcade DDR uses 0.25 (within about 7%).'),
+    ('bpm_gimmicks', 'as charted', 'Speed', 'Half/double BPM sections', ['as charted', 'steady'], None, None,
+     'as charted: slow-downs and speed-ups scroll the way DDR World shows them. steady (practice aid, not like the '
+     'cabinet): parts charted at half or double the main BPM scroll at the normal speed. Judging is the same.'),
 
     ('win_marvelous_ms', 16.7, 'Judging', 'Marvelous window (+/- ms)', 0.5, 5, 60, 'Arcade DDR: about 1 frame (16.7).'),
     ('win_perfect_ms', 33.3, 'Judging', 'Perfect window (+/- ms)', 0.5, 10, 90, 'Arcade DDR: about 2 frames (33.3).'),
     ('win_great_ms', 91.7, 'Judging', 'Great window (+/- ms)', 0.5, 20, 150, 'Arcade DDR: about 5.5 frames (91.7).'),
     ('win_good_ms', 141.7, 'Judging', 'Good window (+/- ms)', 0.5, 30, 250, 'Arcade DDR: about 8.5 frames (141.7).'),
-    ('hold_grace_ms', 350, 'Judging', 'Freeze release grace (ms)', 10, 0, 600,
-     'How long a foot may come off a freeze arrow before it is N.G. Each re-step resets it.'),
+    ('hold_grace_ms', 500, 'Judging', 'Freeze release grace (ms)', 10, 0, 800,
+     'How long a foot may come off a freeze arrow before it is N.G. Each re-step resets it. StepManiaX sensors '
+     'can drop a resting foot for 350-420 ms when weight shifts; real lifts measured 560 ms and up.'),
     ('autoplay', False, 'Judging', 'Autoplay (demo, not scored)', None, None, None, 'Watch a chart play itself.'),
     ('input_debounce_ms', 30, 'Judging', 'Pad flicker filter (ms)', 5, 0, 100,
      'A panel that lets go and presses again within this time counts as still held.'),
@@ -45,9 +49,9 @@ FIELDS = [
     ('life_miss', 8.0, 'Life', 'Life lost per miss (%)', 0.5, 0, 50, ''),
     ('life_gain', 1.0, 'Life', 'Life gained per Perfect+ (%)', 0.1, 0, 10, ''),
 
-    ('arrow_size', 96, 'Look', 'Arrow size (px)', 4, 48, 160, ''),
+    ('arrow_size', 90, 'Look', 'Arrow size (px)', 4, 48, 160, 'DDR World: 90 (an eighth of the screen height). Does not change the speed.'),
     ('lane_gap', 6, 'Look', 'Gap between lanes (px)', 2, 0, 60, ''),
-    ('receptor_y', 150, 'Look', 'Receptor height from top (px)', 10, 40, 700, ''),
+    ('receptor_y', 118, 'Look', 'Receptor height from top (px)', 2, 40, 700, 'DDR World: 118 (16% of the screen).'),
     ('reverse', False, 'Look', 'Reverse scroll (arrows fall)', None, None, None, ''),
     ('field_x', 'center', 'Look', 'Playfield position', ['center', 'left', 'right'], None, None, ''),
     ('video_backgrounds', True, 'Look', 'Video backgrounds', None, None, None,
@@ -55,7 +59,7 @@ FIELDS = [
     ('bg_brightness', 35, 'Look', 'Background brightness (%)', 5, 0, 100, ''),
     ('note_colors', 'rhythm', 'Look', 'Arrow colours', ['rhythm', 'flat'], None, None, 'rhythm: red 4ths, blue 8ths, yellow 16ths, green others.'),
     ('show_early_late', True, 'Look', 'Show FAST/SLOW', None, None, None, ''),
-    ('judge_y', 360, 'Look', 'Judgment text height (px)', 10, 100, 700, ''),
+    ('judge_y', 240, 'Look', 'Judgment text height (px)', 10, 100, 700, 'DDR World: 240, just under the step zone; the combo count sits 156 below it.'),
     ('show_fps', True, 'Look', 'Show FPS', None, None, None, ''),
 
     ('measure_lines', True, 'Training', 'Measure lines', None, None, None,
@@ -64,12 +68,15 @@ FIELDS = [
      'Extra dotted lines halfway between beats, to tell 8ths (blue) from 4ths (red).'),
     ('timing_meter', True, 'Training', 'Step timing meter', None, None, None,
      'Bar at the bottom of the screen: a tick for each recent step, left = early, right = late.'),
+    ('speed_lines', True, 'Training', 'Speed change lines', None, None, None,
+     'Like DDR World: a red line with raised markers scrolls in where the arrows speed up, a blue one with lowered markers where they slow down.'),
     ('beat_flash', True, 'Training', 'Receptors flash on the beat', None, None, None,
      'Like the DDR step zone: the receptors blink on every beat, brighter at each measure.'),
     ('arrow_flash', True, 'Training', 'Arrows flash on the beat', None, None, None,
      'Arrows brighten for a moment on every beat, like arcade DDR note skins.'),
-    ('approach_glow', True, 'Training', 'Glow when an arrow is about to hit', None, None, None,
-     'A receptor starts glowing one beat before its next arrow arrives and peaks when it should be stepped.'),
+    ('approach_glow', True, 'Training', 'Green cue when an arrow is due', None, None, None,
+     'A receptor glows green from one beat before its next arrow, and the arrow sweeps green over its last '
+     'half beat. Both are brightest when it should be stepped.'),
     ('waveform', True, 'Training', 'Waveform strip (BPM, pitch, key)', None, None, None,
      'Song waveform scrolling up the left side with the arrows. Width = loudness, colour = pitch; shows BPM, pitch and key.'),
     ('coach', 'off', 'Coach', 'AI step coach', ['off', 'claude-code', 'claude', 'ollama'], None, None,
@@ -85,6 +92,9 @@ FIELDS = [
     ('lab_claude_model', 'claude-opus-5', 'Lab', 'Lab Claude API model', ['claude-opus-5', 'claude-sonnet-5', 'claude-haiku-4-5'], None, None,
      'Opus 5 edits charts most carefully; Sonnet 5 and Haiku 4.5 answer faster and cost less.'),
     ('lab_clap', True, 'Lab', 'Clap on arrows while previewing', None, None, None, 'Assist tick in the Lab editor (K toggles).'),
+    ('lab_lyrics', 'online', 'Lab', 'Timed lyrics for Lab songs', ['online', 'files only', 'off'], None, None,
+     'online: look songs up on lrclib.net (sends artist, title and length) and keep them as lyrics.lrc. '
+     'files only: use .lrc files or lyrics in the song file.'),
     ('render_height', 1080, 'Display', 'Render resolution (restart)', [720, 900, 1080, 1440], None, None,
      'Height of the drawing surface; lower = more FPS. Scaled to your screen.'),
     ('fullscreen', True, 'Display', 'Fullscreen (restart)', None, None, None, 'Scaled to fill the screen.'),
@@ -107,13 +117,29 @@ FIELDS = [
 ]
 
 # machine settings that are not simple fields: kept in settings.json, edited by the game or by hand
-EXTRA_DEFAULTS = {'outfox_dir': '', 'pad_bindings': {}}
+EXTRA_DEFAULTS = {'outfox_dir': '', 'pad_bindings': {}, 'layout': ''}
+
+# The playfield was re-measured against DDR World footage (2026-09-23). Values still at the old default move to
+# the new one; anything a player changed on purpose is left alone.
+LAYOUT = 'ddr-world-2'
+LAYOUT_MOVES = (('arrow_size', 96, 90), ('receptor_y', 150, 118), ('judge_y', 360, 240),
+                ('bpm_gimmicks', 'steady', 'as charted'))    # steady was the default for one day only
+
+
+def migrate_layout(values):
+    """Move old-default layout values in a settings dict to the DDR World ones. Returns True if any moved."""
+    moved = False
+    for key, old, new in LAYOUT_MOVES:
+        if values.get(key) == old:
+            values[key] = new
+            moved = True
+    return moved
 
 # settings that belong to a player rather than the machine (saved in the active profile).
 # Timing offsets are deliberately NOT here: they correct the machine's audio/video/pad delay, so they
 # are the same for everyone. One player's habits shouldn't move the clock for the whole program.
-PERSONAL = ('scroll_mode', 'target_speed', 'multiplier', 'mult_step',
-            'life_mode', 'measure_lines', 'eighth_lines', 'timing_meter', 'beat_flash', 'arrow_flash', 'approach_glow', 'waveform', 'coach_auto',
+PERSONAL = ('scroll_mode', 'target_speed', 'multiplier', 'mult_step', 'bpm_gimmicks',
+            'life_mode', 'measure_lines', 'eighth_lines', 'timing_meter', 'speed_lines', 'beat_flash', 'arrow_flash', 'approach_glow', 'waveform', 'coach_auto',
             'show_early_late', 'note_colors',
             'reverse', 'arrow_size', 'receptor_y', 'bg_brightness', 'lane_gap', 'field_x', 'judge_y')
 
@@ -169,6 +195,11 @@ class Settings:
                     self.machine[k] = v
                 elif k in EXTRA_DEFAULTS:
                     self.extras[k] = v
+            if self.extras.get('layout') != LAYOUT:
+                migrate_layout(self.machine)
+                self.extras['layout'] = LAYOUT
+                self._merge()
+                self.save()
             if 'pad_bindings' not in data and 'pad_left' in data:
                 import pads                                   # settings from before the pad setup screen
                 legacy = pads.legacy_from_settings(data)

@@ -122,7 +122,7 @@ def _darker(c, f):
 
 
 def arrow(size, col, color, style='note'):
-    """style: note, receptor, receptor_lit, glow."""
+    """style: note, receptor, receptor_lit, glow (a soft halo in `color`)."""
     key = (size, col, color, style)
     surf = _arrow_cache.get(key)
     if surf is not None:
@@ -143,11 +143,69 @@ def arrow(size, col, color, style='note'):
     elif style == 'glow':
         for i in range(10, 0, -1):
             a = int(18 + 14 * (10 - i))
-            pygame.draw.polygon(base, (255, 255, 255, min(255, a)), _poly(big, -0.05 * i + 0.3))
+            pygame.draw.polygon(base, tuple(color[:3]) + (min(255, a),), _poly(big, -0.05 * i + 0.3))
     surf = pygame.transform.smoothscale(base, (size, size))
     surf = pygame.transform.rotate(surf, ROTATION[col])
     _arrow_cache[key] = surf
     return surf
+
+
+BURST_FRAMES = 4
+
+
+def burst(size, col, color, frame):
+    """DDR World hit flash drawn over the receptor: the arrow lit solid and nearly white, an X of light rays
+    and a glow, all tinted `color` (the judgment colour). frame 0..BURST_FRAMES-1 grows it a little.
+    The surface is 2x the arrow size; centre it on the receptor."""
+    key = ('burst', size, col, color, frame)
+    surf = _arrow_cache.get(key)
+    if surf is not None:
+        return surf
+    ss = 2
+    grow = 1.0 + 0.06 * frame
+    big = size * 2 * ss
+    base = pygame.Surface((big, big), pygame.SRCALPHA)
+    c = big / 2.0
+    a = size * ss * grow                          # arrow box, centred
+    off = c - a / 2.0
+    for i in range(8, 0, -1):                     # glow, widest and faintest first
+        pts = [(off + x, off + y) for x, y in _poly(a, -0.06 * i)]
+        pygame.draw.polygon(base, tuple(color[:3]) + (14 + 10 * (8 - i),), pts)
+    ray_len, ray_w = a * 0.72, a * 0.05
+    for ang in (45, 135, 0, 90):                  # X of glints, shorter + behind it
+        length = ray_len if ang in (45, 135) else ray_len * 0.62
+        dx, dy = math.cos(math.radians(ang)), math.sin(math.radians(ang))
+        px, py = -dy * ray_w, dx * ray_w
+        pts = [(c + dx * length, c + dy * length), (c + px, c + py), (c - dx * length, c - dy * length), (c - px, c - py)]
+        pygame.draw.polygon(base, (255, 255, 255, 200 if ang in (45, 135) else 120), pts)
+    pygame.draw.polygon(base, _lighter(color, 0.35) + (255,), [(off + x, off + y) for x, y in _poly(a, 0.0)])
+    pygame.draw.polygon(base, _lighter(color, 0.85) + (255,), [(off + x, off + y) for x, y in _poly(a, 0.16)])
+    surf = pygame.transform.smoothscale(base, (size * 2, size * 2))
+    surf = pygame.transform.rotate(surf, ROTATION[col])
+    _arrow_cache[key] = surf
+    return surf
+
+
+def sweep(size, col, color, reveal, direction=1):
+    """A `color` arrow shown from its leading edge (the top when arrows rise, the bottom with reverse scroll)
+    back to its tail through a soft gradient edge: reveal 0 = hidden, 1 = the whole arrow.
+    Returns a new surface each call; the game uses at most one per lane per frame."""
+    band = max(2, size // 2)
+    key = ('sweepmask', size, direction)
+    mask = _arrow_cache.get(key)
+    if mask is None:
+        mask = pygame.Surface((size, 2 * size + band), pygame.SRCALPHA)
+        for y in range(2 * size + band):
+            a = 255 if y < size else int(255 * (1 - (y - size) / band)) if y < size + band else 0
+            mask.fill((255, 255, 255, a), (0, y, size, 1))
+        if direction < 0:
+            mask = pygame.transform.flip(mask, False, True)
+        _arrow_cache[key] = mask
+    out = arrow(size, col, color).copy()
+    travel = size + band
+    oy = -int(travel * (1 - reveal)) if direction > 0 else -int(travel * reveal)
+    out.blit(mask, (0, oy), special_flags=pygame.BLEND_RGBA_MULT)
+    return out
 
 
 _alpha_cache = {}

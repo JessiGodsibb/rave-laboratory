@@ -199,6 +199,12 @@ class ScoreBook:
         _write_json(os.path.join(self.runs_dir, name), run_detail, indent=1)
         return is_best, prev
 
+    def save_partial_run(self, rel, run_detail):
+        """A Lab playtest that was stopped part way: kept for the assistant, not counted as a play."""
+        os.makedirs(self.runs_dir, exist_ok=True)
+        name = '%s-%s-partial.json' % (time.strftime('%Y%m%d-%H%M%S'), ''.join(ch if ch.isalnum() else '_' for ch in rel)[-60:])
+        _write_json(os.path.join(self.runs_dir, name), run_detail, indent=1)
+
     def is_favorite(self, rel):
         return rel in self.data['favorites']
 

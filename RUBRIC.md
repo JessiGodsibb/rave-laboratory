@@ -77,6 +77,8 @@ Measured on your PC: a steady 100 fps with VSync at 1080p and at 1440p. The wors
 |---|---|---|
 | 4.1 | Arrow shape and colours (red 4ths, blue 8ths, yellow 16ths). Readable? | |
 | 4.2 | Speed: one read speed for every song (225 to start). Does every song scroll the same? Adjust only Design > Speed > Read speed. | |
+| 4.2b | Speed changes (Blizzard of Arrows, Battle Against a True Hero): do the red/blue speed change lines warn you in time, like DDR World? Design > Speed > Half/double BPM sections > steady is the practice option. | |
+| 4.2c | Hit feel: does each step flash the step zone like DDR World, and does the judgment snap in? | |
 | 4.3 | Receptor height, arrow size, background brightness. Adjust in Design > Look | |
 | 4.4 | Judgment text and combo: in the way, or not noticeable enough? | |
 
@@ -120,7 +122,11 @@ Saved charts show up in the song list (and in OutFox, after clearing its song ca
 | Talk to the assistant | Click the box at the bottom left, or the quick buttons | Enter, type, Enter |
 | Undo / save | Undo, Redo, Save | Ctrl+Z, Ctrl+Y, Ctrl+S (it also saves by itself) |
 
-If the grid is off: +/-0.1 BPM, x2 / ÷2, -5/+5 ms, and bar < > (moves where measures start by one beat).
+If the grid is off: +/-0.1 BPM, x2 / ÷2, -5/+5 ms, bar < > (moves where measures start by one beat) and grid ±½ beat
+(moves the beat grid; arrows you recorded stay on the music). The side panel shows **chart vs music** (the chart's
+beats measured against the audio) with an "Align chart to music" button when it is sure, warns when the beats may be
+on the off-beat, and offers a grid break where the music's beat grid moves part-way (mashups, edits). The assistant
+sees the same measurements and can only move the grid by fractions of a beat you name or by the measured amount.
 The assistant is set in Design Mode (F1) > Lab: auto uses Claude Code when it is installed and signed in, else the Claude API when ANTHROPIC_API_KEY is set, else Ollama, else the built-in generator.
 
 | # | Try this | Score |

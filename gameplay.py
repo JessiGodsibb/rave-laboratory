@@ -16,6 +16,11 @@ JUDGES = ['marvelous', 'perfect', 'great', 'good', 'miss']
 GRADES = [(990000, 'AAA'), (950000, 'AA+'), (900000, 'AA'), (890000, 'AA-'), (850000, 'A+'), (800000, 'A'),
           (790000, 'A-'), (750000, 'B+'), (700000, 'B'), (690000, 'B-'), (650000, 'C+'), (600000, 'C'),
           (590000, 'C-'), (550000, 'D+'), (0, 'D')]
+GO_GREEN = (90, 255, 140)      # the step cue colour, like a held freeze
+# DDR's 1x: one beat of scroll = 100 px on a 720-line screen. Measured from DDR World footage (Blizzard of
+# Arrows at x2.75, 175 BPM, scrolls 1,190 px/s at 1080p), so a read speed here means the same as DDR's SPEED.
+BEAT_PX = 100
+BURST_S = 0.11                 # DDR World's hit flash lasts about 6-7 frames at 60 fps
 LAMPS = ['FAILED', 'CLEAR', 'LIFE4 CLEAR', 'GOOD FULL COMBO', 'GREAT FULL COMBO', 'PERFECT FULL COMBO', 'MARVELOUS FULL COMBO']
 
 
@@ -23,6 +28,15 @@ def grade_for(score, failed):
     if failed:
         return 'E'
     return next(g for s, g in GRADES if score >= s)
+
+
+def _quant_of(beat):
+    """4, 8, 12, 16, ... for a beat position (48 ticks per beat), like the simfile row quantisation."""
+    tick = int(round(beat * 48)) % 48
+    for q in (4, 8, 12, 16, 24, 32, 48, 64):
+        if tick % (192 // q) == 0:
+            return q
+    return 192
 
 
 def speed_multiplier(cfg, main_bpm):
@@ -62,6 +76,33 @@ class Gameplay:
         notes = self.chart.notes
         last_beat = max([n.end_beat or n.beat for n in notes] or [4.0])
         self.bpm_main = chartstats.bpm_estimate(self.timing, last_beat)['dominant']
+        # Arrows scroll by vis_timing. With 'steady', sections charted at half/double the main BPM (a DDR
+        # scroll gimmick over music that keeps its tempo) scroll in step with the music instead.
+        self.vis_timing, steady = self.timing, []
+        if self.cfg.bpm_gimmicks == 'steady':
+            self.vis_timing, steady = self.timing.steady_copy(self.bpm_main)
+        for n in notes:
+            if steady:
+                n.vbeat = self.vis_timing.beat_at(n.time)
+                n.vend = self.vis_timing.beat_at(n.end_time) if n.kind in ('hold', 'roll') else n.vbeat
+                if any(a - 1e-6 <= n.beat < b for a, b in steady):
+                    n.quant = _quant_of(n.vbeat)        # colour by the music's beat, as it is heard
+            else:
+                n.vbeat, n.vend = n.beat, n.end_beat
+        # DDR World marks a scroll-speed change with a line that scrolls in with the arrows: red with a raised
+        # marker where it speeds up, blue with a lowered one where it slows down. Only sustained changes get one:
+        # in DDR World's Blizzard of Arrows the 2-beat slow-down and the 4-beat 350 burst are marked, the
+        # quarter/half-beat stutters are not. So both the old and the new speed must last at least a beat.
+        runs = []
+        for b, v in self.vis_timing.bpms:
+            if not runs or abs(runs[-1][1] - v) > 0.01:
+                runs.append((b, v))
+        self.speed_changes = []
+        for i in range(1, len(runs)):
+            before = runs[i][0] - runs[i - 1][0]
+            after = (runs[i + 1][0] if i + 1 < len(runs) else float('inf')) - runs[i][0]
+            if before >= 0.99 and after >= 0.99:
+                self.speed_changes.append((runs[i][0], runs[i][1] > runs[i - 1][1]))
         taps, self.holds, self.mine_rows = [], [], []
         by_time, mines_by_time = {}, {}
         for n in self.chart.notes:
@@ -107,6 +148,7 @@ class Gameplay:
         self.flickers = 0
         self.events = []
         self.flash = [0.0] * 4
+        self.burst = [None] * 4            # (when, judgment) of each lane's last hit, for the hit flash
         self.pressed = [False] * 4
         self.judge_show = None
         self.hold_msgs = [None] * 4
@@ -234,6 +276,9 @@ class Gameplay:
             dt = max(offs, key=abs)
         name = self._window(dt)
         st.judge, st.offset = name, dt
+        now = time.perf_counter()
+        for col in st.hits:
+            self.burst[col] = (now, name)
         self.offsets.append(dt)
         self.recent.append((dt, time.perf_counter(), name))
         del self.recent[:-24]
@@ -339,7 +384,7 @@ class Gameplay:
             if h['released_at'] is not None and t - h['released_at'] > grace and t < n.end_time:
                 h['state'] = 'ng'
                 # remember where the freeze was when it failed, so it scrolls off from there
-                h['ng_beat'] = self.timing.beat_at(self.now() - self.cfg.visual_offset_ms / 1000.0)
+                h['ng_beat'] = self.vis_timing.beat_at(self.now() - self.cfg.visual_offset_ms / 1000.0)
                 self.counts['ng'] += 1
                 self.combo = 0
                 self._hurt()
@@ -420,6 +465,12 @@ class Gameplay:
             'cleared': not failed, 'lamp': LAMPS[lamp], 'lamp_rank': lamp, 'offsets_ms': [round(o * 1000, 1) for o in taps],
             'timing': stats, 'audio_offset_ms': self.cfg.audio_offset_ms, 'sync_ms': self.sync_ms,
             'visual_offset_ms': self.cfg.visual_offset_ms, 'events': self.events, 'releases': self.releases, 'flickers': self.flickers, 'autoplay': self.autoplayed or self.start_at > 0,
+            # per step: [song time, judgment ('unplayed' after a quit), timing in ms]; and freezes that went N.G.
+            'steps': [[round(st.time, 3), st.judge or ('miss' if st.time < self.now() else 'unplayed'),
+                       None if st.offset is None else round(st.offset * 1000, 1)]
+                      for st in self.steps if st.time >= self.start_at - 0.01],
+            'freeze_ng': [round(h['note'].time, 3) for h in self.holds if h['state'] == 'ng'], 'autoplayed': self.autoplayed,
+            'start_at': round(self.start_at, 3), 'stopped_at': round(self.now(), 3),
         }
 
     # ------------------------------------------------------------ drawing
@@ -455,10 +506,10 @@ class Gameplay:
             ry = gfx.H - ry
             direction = -1
         mult = speed_multiplier(c, self.bpm_main)
-        cur_beat = self.timing.beat_at(vis_t)
+        cur_beat = self.vis_timing.beat_at(vis_t)
         constant = c.scroll_mode == 'constant'
-        px_beat = size * mult
-        px_sec = size * c.target_speed / 60.0
+        px_beat = BEAT_PX * gfx.U * mult
+        px_sec = BEAT_PX * gfx.U * c.target_speed / 60.0
 
         def y_of(note_time, note_beat):
             if constant:
@@ -469,11 +520,13 @@ class Gameplay:
         surf.blit(lane, (x0 - u(8), 0))
         if c.measure_lines or c.eighth_lines:
             self._draw_beat_lines(surf, x0, width, y_of, cur_beat, direction)
+        if c.speed_lines and self.speed_changes and not constant:
+            self._draw_speed_lines(surf, x0, width, y_of)
         if c.waveform:
             if self.wave is None and self.song.music:
                 self.wave = wavestrip.WaveStrip(self.song.music)
             if self.wave is not None:
-                self.wave.draw(surf, self.timing, cur_beat, vis_t, ry, direction, px_beat, px_sec, constant, x0)
+                self.wave.draw(surf, self.vis_timing, cur_beat, vis_t, ry, direction, px_beat, px_sec, constant, x0)
 
         pc = time.perf_counter()
         beat_phase = cur_beat % 1.0
@@ -487,12 +540,13 @@ class Gameplay:
             if not lit and c.beat_flash and pulse > 0:
                 strength = pulse * (0.75 if on_measure else 0.45)
                 surf.blit(gfx.faded(gfx.arrow(size, col, (0, 0, 0), 'receptor_lit'), strength), (cx, ry - size // 2))
-            if col in upcoming:
-                # grows over the last beat before the arrow reaches the receptor
-                closeness = 1.0 - min(1.0, max(0.0, upcoming[col] - cur_beat))
-                if closeness > 0:
-                    glow = gfx.arrow(size, col, (255, 255, 255), 'glow')
-                    surf.blit(gfx.faded(glow, closeness ** 2 * 0.9), (cx, ry - size // 2))
+            if c.approach_glow and col in upcoming:
+                # green halo: builds over the last beat and peaks when the arrow should be stepped; it goes
+                # out the moment the arrow is hit, when the hit flash takes over
+                level = 1.0 - min(1.0, max(0.0, upcoming[col] - cur_beat))
+                if level > 0.05:
+                    halo = gfx.arrow(size, col, GO_GREEN, 'glow')
+                    surf.blit(gfx.faded(halo, level ** 2 * 0.9), (cx, ry - size // 2))
         arrow_lit = c.arrow_flash and beat_phase < 0.2
 
         # holds (bodies under heads). Once the head is hit, the freeze stays pinned to the
@@ -501,11 +555,11 @@ class Gameplay:
             n = h['note']
             if h['state'] == 'ok' or n.end_time < vis_t - 0.2:
                 continue
-            y1 = y_of(n.time, n.beat)
-            y2 = y_of(n.end_time, n.end_beat)
+            y1 = y_of(n.time, n.vbeat)
+            y2 = y_of(n.end_time, n.vend)
             pinned = self._engaged(h)
-            if h['state'] == 'ng' and h.get('ng_beat', -1e9) > n.beat:
-                y1 = y_of(self.timing.time_at(h['ng_beat']), h['ng_beat'])
+            if h['state'] == 'ng' and h.get('ng_beat', -1e9) > n.vbeat:
+                y1 = y_of(self.vis_timing.time_at(h['ng_beat']), h['ng_beat'])
             if pinned and (y1 - ry) * direction < 0:
                 y1 = ry
             if pinned and (y2 - ry) * direction < 0:
@@ -533,7 +587,7 @@ class Gameplay:
 
         # taps and hold heads
         for st in self.steps[max(0, self.miss_ptr - 8):]:
-            y = y_of(st.time, st.notes[0].beat)
+            y = y_of(st.time, st.notes[0].vbeat)
             if (direction > 0 and y > gfx.H + size) or (direction < 0 and y < -size):
                 break
             if st.judge not in (None, 'miss') or (direction > 0 and y < -size) or (direction < 0 and y > gfx.H + size):
@@ -547,18 +601,33 @@ class Gameplay:
                 color = (255, 140, 40) if n.kind == 'roll' else gfx.quant_color(n.quant, c.note_colors)
                 if arrow_lit:
                     color = gfx.lighter(color)
-                surf.blit(gfx.arrow(size, n.col, color), (x0 + n.col * pitch, int(y) - size // 2))
+                nx, top = x0 + n.col * pitch, int(y) - size // 2
+                surf.blit(gfx.arrow(size, n.col, color), (nx, top))
+                if upcoming.get(n.col) == st.notes[0].vbeat:
+                    self._draw_sheen(surf, n.col, nx, top, size, direction, st.notes[0].vbeat - cur_beat)
 
         for row in self.mine_rows:
             if row['done']:
                 continue
-            y = y_of(row['time'], row['notes'][0].beat)
+            y = y_of(row['time'], row['notes'][0].vbeat)
             if (direction > 0 and y > gfx.H + size) or (direction < 0 and y < -size):
                 break
             for n in row['notes']:
                 surf.blit(gfx.mine(size), (x0 + n.col * pitch, int(y) - size // 2))
 
-        # hit glow + freeze OK/NG
+        # DDR-style hit flash over the receptor, in the judgment's colour
+        for col in range(4):
+            b = self.burst[col]
+            if b is None or pc - b[0] >= BURST_S:
+                continue
+            age = pc - b[0]
+            frame = min(gfx.BURST_FRAMES - 1, int(age / BURST_S * gfx.BURST_FRAMES))
+            img = gfx.burst(size, col, COLORS[b[1]], frame)
+            if age > 0.08:
+                img = gfx.faded(img, 1.0 - (age - 0.08) / (BURST_S - 0.08) * 0.5)
+            surf.blit(img, img.get_rect(center=(x0 + col * pitch + size // 2, ry)))
+
+        # freeze OK/NG
         for col in range(4):
             msg = self.hold_msgs[col]
             if msg and pc - msg[1] < 0.5:
@@ -569,13 +638,23 @@ class Gameplay:
         self._draw_judgment(surf, x0, width, pc)
         if c.timing_meter:
             self._draw_timing_meter(surf, x0, width, pc)
-        self._draw_hud(surf, x0, width, mult, now)
+        self._draw_hud(surf, x0, width, mult, now, self.vis_timing._bpm_at(cur_beat))
+
+    def _draw_sheen(self, surf, col, x, top, size, direction, ahead):
+        """Over its last half beat an arriving arrow turns green, sweeping from its leading edge back through
+        a soft gradient, so it is green when it should be stepped."""
+        f = 1.0 - min(1.0, max(0.0, ahead / 0.5))
+        if f <= 0:
+            return
+        img = gfx.sweep(size, col, GO_GREEN, f, direction)
+        img.set_alpha(int(255 * (0.35 + 0.45 * f)))
+        surf.blit(img, (x, top))
 
     def _next_note_beats(self, cur_beat):
         """Beat of the next arrow still to be stepped in each column (within the next 2 beats)."""
         out = {}
         for st in self.steps[self.miss_ptr:]:
-            beat = st.notes[0].beat
+            beat = st.notes[0].vbeat
             if beat > cur_beat + 2.0:
                 break
             if st.judge is not None:
@@ -587,6 +666,20 @@ class Gameplay:
                 break
         return out
 
+    def _draw_speed_lines(self, surf, x0, width, y_of):
+        left, right = x0 - u(8), x0 + width + u(8)
+        t = u(11)
+        for beat, faster in self.speed_changes:
+            y = y_of(self.vis_timing.time_at(beat), beat)
+            if not -t <= y <= gfx.H + t:
+                continue
+            y = int(y)
+            colr = (255, 70, 80) if faster else (70, 170, 255)
+            pygame.draw.line(surf, colr, (left, y), (right, y), max(2, u(3)))
+            for x in (left - u(4) - t, right + u(4) + t):
+                tip, base = (y - t, y + t) if faster else (y + t, y - t)
+                pygame.draw.polygon(surf, colr, [(x, tip), (x - t, base), (x + t, base)])
+
     def _draw_beat_lines(self, surf, x0, width, y_of, cur_beat, direction):
         c = self.cfg
         start = int(math.floor(cur_beat)) - 2
@@ -595,7 +688,8 @@ class Gameplay:
         for b in range(start, start + 64):
             for sub in subs:
                 beat = b + sub
-                y = y_of(self.timing.time_at(beat), beat)
+                t = self.vis_timing.time_at(beat)
+                y = y_of(t, beat)
                 if (direction > 0 and y > gfx.H + 4) or (direction < 0 and y < -4):
                     return
                 if not -4 <= y <= gfx.H + 4:
@@ -608,7 +702,10 @@ class Gameplay:
                     continue
                 elif b % 4 == 0:
                     pygame.draw.line(surf, (190, 200, 235), (left, y), (right, y), max(1, u(2)))
-                    gfx.blit_text(surf, str(b // 4 + 1), 13, (left - u(6), y), (190, 200, 235), True, 'midright')
+                    # numbered by the chart's own measures (the coach and Lab mode use those)
+                    m = self.timing.beat_at(t) / 4.0
+                    if abs(m - round(m)) < 1e-3:
+                        gfx.blit_text(surf, str(int(round(m)) + 1), 13, (left - u(6), y), (190, 200, 235), True, 'midright')
                 else:
                     pygame.draw.line(surf, (85, 95, 130), (left, y), (right, y), 1)
 
@@ -654,7 +751,7 @@ class Gameplay:
             return
         c = self.cfg
         cy = u(c.judge_y) if not c.reverse else gfx.H - u(c.judge_y)
-        pop = 1.0 + max(0.0, 0.18 - age) * 1.2
+        pop = 1.0 + max(0.0, 0.05 - age) * 2.4           # DDR World: full size within about 3 frames
         label = name.upper()
         s = gfx.outlined(label, 46, COLORS[name])
         if pop != 1.0:
@@ -663,12 +760,17 @@ class Gameplay:
             s = s.copy()
             s.set_alpha(int(255 * (0.9 - age) / 0.3))
         surf.blit(s, s.get_rect(center=(x0 + width // 2, cy)))
+        down = -1 if c.reverse else 1
         if combo >= 4 and name != 'miss':
-            cs = gfx.outlined('%d COMBO' % combo, 26, COLORS['text'])
-            surf.blit(cs, cs.get_rect(center=(x0 + width // 2, cy + u(46))))
+            # DDR World puts the combo count mid-lane, well below the judgment
+            ccy = cy + down * u(156)
+            num = gfx.outlined(str(combo), 52, COLORS['text'])
+            surf.blit(num, num.get_rect(center=(x0 + width // 2, ccy)))
+            lab = gfx.outlined('COMBO', 22, COLORS['text'])
+            surf.blit(lab, lab.get_rect(center=(x0 + width // 2, ccy + u(40))))
         if el and c.show_early_late:
             es = gfx.outlined(el, 20, (90, 170, 255) if el == 'FAST' else (255, 120, 80))
-            surf.blit(es, es.get_rect(center=(x0 + width // 2, cy - u(40))))
+            surf.blit(es, es.get_rect(center=(x0 + width // 2, cy + down * u(40))))
 
     def _draw_life(self, surf, bar):
         c = self.cfg
@@ -740,7 +842,7 @@ class Gameplay:
             surf.blit(flash, bar)
             gfx.blit_text(surf, 'DANGER', 14, (bar.centerx, bar.centery), (255, 255, 255) if pulse > 0.5 else (255, 120, 130), True, 'center')
 
-    def _draw_hud(self, surf, x0, width, mult, now):
+    def _draw_hud(self, surf, x0, width, mult, now, bpm):
         c = self.cfg
         # life bar across the top of the playfield
         bar = pygame.Rect(x0, u(18), width, u(22))
@@ -759,7 +861,11 @@ class Gameplay:
         diff = self.chart
         gfx.blit_text(surf, '%s %d' % (simfile.DIFF_NAMES.get(diff.diff, diff.diff), diff.meter), 18,
                       (sx, u(46)), COLORS[diff.diff], True, anchor)
-        speed = 'CMOD %d' % c.target_speed if c.scroll_mode == 'constant' else 'x%g  (read %d)' % (mult, round(mult * self.bpm_main))
+        # like DDR World's BPM and SPEED readouts, live through every speed change
+        if c.scroll_mode == 'constant':
+            speed = 'BPM %d   CMOD %d' % (round(bpm), c.target_speed)
+        else:
+            speed = 'BPM %d   SPEED %d   x%g' % (round(bpm), round(mult * bpm), mult)
         gfx.blit_text(surf, speed, 16, (sx, u(72)), COLORS['dim'], False, anchor)
         if now < self.start_at:
             gfx.blit_text(surf, 'To quit: stand on Up+Down 2 s, or hold Back / Esc 1 s', 16, (sx, u(96)), COLORS['dim'], False, anchor)

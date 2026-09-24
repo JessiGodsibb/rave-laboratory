@@ -22,10 +22,14 @@ import numpy as np
 import pygame
 
 import bgvideo
+import ddcplace
 import gfx
 import labai
 import labaudio
 import labchart
+import labfeet
+import lablyrics
+import labpatterns
 import simfile
 import wavestrip
 from gfx import COLORS, u
@@ -82,23 +86,39 @@ class Job:
         self.done = True
 
 
-def _import_job(job, path):
+def _import_job(job, path, lyrics_mode='online'):
     folder, info = labaudio.import_media(path, lambda s: setattr(job, 'status', s))
     p = labchart.Project(folder)
     for k, v in info.items():
         if hasattr(p, k):
             setattr(p, k, v)
-    _analyse_into(job, p, None, None)
+    _analyse_into(job, p, None, None, lyrics_mode)
     p.save()
     return p
 
 
-def _analyse_into(job, p, bpm, offset):
-    an = labaudio.analyse(p.music_path(), lambda s: setattr(job, 'status', s), bpm, offset)
-    p.analysis = an
-    p.bpm, p.offset = an['bpm'], an['offset']
+def _analyse_into(job, p, bpm, offset, lyrics_mode='online', shifts=None):
+    """A first look (bpm None: tempo, beat and downbeat are detected and become the project's timing) or a
+    re-read of the rhythm grid for the timing given. Runs in a Job; if the timing changed while it ran, the
+    result is dropped and the grid is read again for the current timing (quick: the frames are cached now)."""
+    an = labaudio.analyse(p.music_path(), lambda s: setattr(job, 'status', s), bpm, offset, shifts)
+    env = an.pop('_notes_env', None)
     if bpm is None:
+        p.bpm, p.offset, p.shifts = an['bpm'], an['offset'], [list(x) for x in (an.get('shifts') or [])]
         p.sample_start = an['sample_start']
+    if labaudio.grid_matches(an, p.timing()):
+        p.analysis = an
+    else:
+        p.ensure_grid()
+    p.check_grid()
+    # lyrics: .lrc files and song tags every time (cheap), LRCLIB until it has answered 'none' for this song
+    if lyrics_mode != 'off':
+        job.status = 'Looking for timed lyrics'
+        asked = (p.lyrics or {}).get('why', '').startswith('LRCLIB has no')
+        old = p.lyrics
+        p.lyrics = lablyrics.find(p, env, lyrics_mode == 'online' and not asked, an.get('length'))
+        if old and old.get('source') and not p.lyrics.get('source'):
+            p.lyrics = old                      # keep what we had if the lookup failed this time
     return p
 
 
@@ -132,6 +152,7 @@ class LabScreen:
         self.project = None
         pygame.key.set_repeat(320, 45)
         self.refresh_list()
+        labpatterns.ensure(app.library)  # learn arrow patterns from the library's official charts (background)
 
     # ================================================================== list view
 
@@ -161,7 +182,7 @@ class LabScreen:
         if not labaudio.kind_of(path):
             self.app.toast('That is not a song or video file')
             return
-        self.job, self.job_kind = Job(_import_job, path), 'import'
+        self.job, self.job_kind = Job(_import_job, path, self.app.cfg.lab_lyrics), 'import'
 
     def browse(self, kind='media'):
         if self.browse_thread and self.browse_thread.is_alive():
@@ -191,6 +212,11 @@ class LabScreen:
         self.last_click = (0, None)
         self.undo_stack, self.redo_stack = [], []
         self.clip = []
+        self.clip_src = None             # (first, last measure) the clipboard came from, for Paste at repeats
+        self.recording = None            # free mode: steps from the pad become arrows
+        self.rec_countdown = None
+        self.last_recorded = None
+        self._feet = (None, None)
         self.dirty = False
         self.saved_at = time.perf_counter()
         self.playing = False
@@ -210,7 +236,21 @@ class LabScreen:
         self.wrap_cache = {}
         self.wave = None
         self.analysis_job = None
+        self.check_thread = None
+        self.check_due = None
         threading.Thread(target=self._load_wave, daemon=True).start()
+        if labaudio.needs_start_fix(p.music_path()):
+            # audio pulled out of a video by an older import seeks 42 ms early: rewrite it once (the analysis
+            # below re-reads it; the sound is the same)
+            if labaudio.fix_audio_start(p.music_path(), os.path.join(p.folder, p.video) if p.video else None):
+                self.app.toast('Song file restamped so playing from the middle lands on time')
+        if p.analysis and not p.ensure_grid():
+            self.reanalyse()             # an older project, or the chart file's timing changed: read the grid again
+        elif p.analysis and ('ddc' not in p.analysis or 'notes' not in p.analysis) and ddcplace.available():
+            self.reanalyse()             # projects from before the step placement model / cues: add them
+        else:
+            self.check_due = time.perf_counter() + 0.2
+        labpatterns.ensure(self.app.library)     # in case the song scan was still running when Lab mode opened
         if not p.charts:
             self.send_chat('Make a starting chart for this song. Pick a friendly level for the open difficulty.', shown=True)
 
@@ -224,6 +264,12 @@ class LabScreen:
 
     def on_action(self, action, down, stamp):
         """Pad buttons (and nothing else: the keyboard comes through key())."""
+        if self.mode == 'edit' and self.recording is not None:
+            if action in ('left', 'down', 'up', 'right'):
+                self.rec_step(['left', 'down', 'up', 'right'].index(action), down, stamp)
+            elif action == 'back' and down:
+                self.stop_record()
+            return
         if not down:
             return
         if self.mode == 'list':
@@ -340,11 +386,15 @@ class LabScreen:
 
     def close(self):
         """Called by the app when this screen is replaced or the game closes."""
+        if getattr(self, 'recording', None) is not None:
+            self.stop_record()
         self._stop(keep_cursor=True)
         if self.mode == 'edit' and self.dirty:
             self.save()
 
     def close_editor(self):
+        if self.recording is not None:
+            self.stop_record()
         self._stop(keep_cursor=True)
         if self.dirty:
             self.save()
@@ -354,9 +404,14 @@ class LabScreen:
         self.app.library.rescan()
         self.refresh_list()
 
-    def resume(self):
+    def resume(self, stopped_at=None):
+        """Back from a playtest. stopped_at: song time where the player quit, so the cursor lands there for review."""
         pygame.key.set_repeat(320, 45)
         self.music_loaded = False
+        if stopped_at is not None and self.mode == 'edit' and self.project is not None:
+            self.cursor = max(0, int(self.project.tick_of_time(stopped_at)) // TICKS * TICKS)
+            self.keep_visible()
+            self.app.toast('Stopped at measure %d' % (self.cursor // MEASURE + 1))
 
     # ================================================================== editor model helpers
 
@@ -375,21 +430,25 @@ class LabScreen:
 
     def checkpoint(self):
         p = self.project
-        self.undo_stack.append((p.bpm, p.offset, self.diff, [(c.diff, c.meter, c.desc, [n.astuple() for n in c.notes]) for c in p.charts]))
+        self.undo_stack.append((p.bpm, p.offset, [list(x) for x in p.shifts], self.diff,
+                                [(c.diff, c.meter, c.desc, [n.astuple() for n in c.notes]) for c in p.charts]))
         del self.undo_stack[:-200]
         self.redo_stack = []
         self.dirty = True
 
     def _restore(self, snap):
         p = self.project
-        p.bpm, p.offset, self.diff, charts = snap
+        p.bpm, p.offset, shifts, self.diff, charts = snap
+        p.shifts = [list(x) for x in shifts]
         p.charts = [labchart.LChart(d, m, desc, [LNote(*t) for t in notes]) for d, m, desc, notes in charts]
         self.sel = set()
         self.dirty = True
+        self.reanalyse()                 # the grid follows the timing that came back
 
     def _snapshot_now(self):
         p = self.project
-        return (p.bpm, p.offset, self.diff, [(c.diff, c.meter, c.desc, [n.astuple() for n in c.notes]) for c in p.charts])
+        return (p.bpm, p.offset, [list(x) for x in p.shifts], self.diff,
+                [(c.diff, c.meter, c.desc, [n.astuple() for n in c.notes]) for c in p.charts])
 
     def undo(self):
         if self.undo_stack:
@@ -463,6 +522,16 @@ class LabScreen:
     def _key_edit(self, ev):
         k, mod = ev.key, ev.mod
         ctrl, shift = mod & pygame.KMOD_CTRL, mod & pygame.KMOD_SHIFT
+        if self.recording is not None:
+            arrows = {pygame.K_LEFT: 0, pygame.K_DOWN: 1, pygame.K_UP: 2, pygame.K_RIGHT: 3}
+            if k in arrows:
+                self.rec_step(arrows[k], True, time.perf_counter())
+            elif k in (pygame.K_r, pygame.K_ESCAPE, pygame.K_SPACE):
+                self.stop_record()
+            return
+        if ctrl and shift and k == pygame.K_v:
+            self.paste_at_repeats()
+            return
         if ctrl:
             if k == pygame.K_z:
                 self.redo() if shift else self.undo()
@@ -504,10 +573,14 @@ class LabScreen:
             self.delete_sel()
         elif k == pygame.K_t:
             self.cycle_type()
+        elif k == pygame.K_r:
+            self.start_record()
+        elif k == pygame.K_f:
+            self.fill_style(everything=bool(shift))
         elif k == pygame.K_m:
             self.mirror_sel({0: 3, 3: 0} if shift else {0: 3, 3: 0, 1: 2, 2: 1})
         elif k == pygame.K_SPACE:
-            self.toggle_play()
+            self.toggle_play(back=bool(shift))
         elif k == pygame.K_k:
             self.app.cfg.set('lab_clap', not self.app.cfg.lab_clap)
             self.app.toast('Clap %s' % ('on' if self.app.cfg.lab_clap else 'off'))
@@ -524,13 +597,18 @@ class LabScreen:
             self.set_chat_focus(True)
         elif k == pygame.K_ESCAPE:
             if self.playing:
-                self._stop()
+                self._stop(keep_cursor=True)
             elif self.sel:
                 self.sel = set()
             else:
                 self.close_editor()
 
     def _key_up(self, ev):
+        if self.recording is not None:
+            arrows = {pygame.K_LEFT: 0, pygame.K_DOWN: 1, pygame.K_UP: 2, pygame.K_RIGHT: 3}
+            if ev.key in arrows:
+                self.rec_step(arrows[ev.key], False, time.perf_counter())
+            return
         col = {pygame.K_1: 0, pygame.K_2: 1, pygame.K_3: 2, pygame.K_4: 3,
                pygame.K_KP1: 0, pygame.K_KP2: 1, pygame.K_KP3: 2, pygame.K_KP4: 3}.get(ev.key)
         if col is None or col not in self.key_down:
@@ -629,9 +707,139 @@ class LabScreen:
             return
         base = min(n.tick for n in self.sel) // self.step() * self.step()
         self.clip = [(n.tick - base, n.col, n.kind, n.length) for n in self.sel]
+        self.clip_src = (base // MEASURE + 1, max(n.tick for n in self.sel) // MEASURE + 1, base % MEASURE)
         if cut:
             self.delete_sel()
         self.app.toast('%s %d arrows' % ('Cut' if cut else 'Copied', len(self.clip)))
+
+    def paste_at_repeats(self):
+        """Ctrl+Shift+V: the copied arrows go to every place the music they came from comes back (the same lyric
+        line sung again, or measures that sound alike)."""
+        if not self.clip or not self.clip_src:
+            self.app.toast('Copy some arrows first (Ctrl+C), then Ctrl+Shift+V puts them at every repeat')
+            return
+        a, b, rel = self.clip_src
+        spots = labchart.find_repeats(self.project, a, b)
+        if not spots:
+            self.app.toast('Found no repeat of measures %d-%d (no matching lyric, nothing that sounds alike)' % (a, b))
+            return
+        self.checkpoint()
+        c = self.ensure_chart()
+        new = set()
+        span = max(dt for dt, _, _, _ in self.clip) + 1
+        for start, _ in spots:
+            base = (start - 1) * MEASURE + rel
+            c.notes = [n for n in c.notes if not base <= n.tick < base + span]     # the copy replaces what was there
+            new |= {LNote(base + dt, col, kind, length) for dt, col, kind, length in self.clip}
+        c.notes += list(new)
+        self._resolve(new)
+        self.sel = new
+        self.app.toast('Pasted at measure%s %s (%s)' % ('s' if len(spots) > 1 else '', ', '.join(str(s) for s, _ in spots),
+                                                      spots[0][1]))
+
+    def fill_style(self, everything=False):
+        """F: keep the selected measures (or the last recording), copy them onto their repeats and fill the empty
+        measures in their style. Shift+F regenerates every measure you didn't record."""
+        rng = self.sel_measures() or self.last_recorded
+        if not rng:
+            self.app.toast('Select some measures (or record with R) first: F fills the rest of the chart in that style')
+            return
+        self.checkpoint()
+        c = self.ensure_chart()
+        try:
+            msg = labchart.fill_from(self.project, c, rng[0], rng[1], everything)
+        except ValueError as e:
+            self.app.toast(str(e))
+            return
+        self.sel = set()
+        self.project.chat.append({'role': 'note', 'text': 'Fill in my style: ' + msg})
+        self.chat_scroll = 0
+        self.app.toast('Filled the chart from measures %d-%d (Ctrl+Z undoes)' % rng)
+
+    # ------------------------------------------------------------------ free mode (record from the pad)
+
+    def start_record(self):
+        """R: after a 3-second count-in the song plays from the cursor and every step on the pad (or arrow key)
+        becomes an arrow on the current snap; hold a panel for a freeze. R, Space, Esc or Back stops."""
+        if self.recording is not None:
+            self.stop_record()
+            return
+        self._stop(keep_cursor=True)
+        self.checkpoint()
+        self.ensure_chart()
+        self.recording = {'from': self.cursor // TICKS * TICKS, 'placed': set(), 'down': {}, 'pending': {}}
+        self.rec_countdown = time.perf_counter() + 3.0
+        self.sel = set()
+
+    def _rec_time(self, stamp):
+        return stamp - self.play_origin - self.app.cfg.audio_offset_ms / 1000.0
+
+    def rec_step(self, col, down, stamp):
+        r = self.recording
+        if r is None or not self.playing:
+            return
+        debounce = getattr(self.app.cfg, 'input_debounce_ms', 30) / 1000.0
+        if not down:
+            if col in r['down']:
+                r['pending'][col] = stamp                    # applied in update() unless the panel comes back
+            return
+        if col in r['pending'] and stamp - r['pending'][col] <= debounce:
+            del r['pending'][col]                            # sensor flicker: the foot never left
+            return
+        tick = self.snap(self.project.tick_of_time(self._rec_time(stamp)))
+        if tick < r['from']:
+            return
+        n = self.chart().place(LNote(tick, col))
+        r['placed'].add(n)
+        r['down'][col] = (self._rec_time(stamp), n)
+
+    def _rec_release(self, col, stamp):
+        r = self.recording
+        t_down, n = r['down'].pop(col)
+        r['pending'].pop(col, None)
+        t_up = self._rec_time(stamp)
+        if t_up - t_down >= max(0.3, 0.75 * 60.0 / self.project.bpm):
+            end = self.snap(self.project.tick_of_time(t_up))
+            if end - n.tick >= self.step():
+                c = self.chart()
+                n.kind, n.length = 'hold', end - n.tick
+                if n in c.notes:
+                    c.notes.remove(n)
+                c.place(n)
+
+    def stop_record(self):
+        r = self.recording
+        if r is None:
+            return
+        self.rec_countdown = None
+        now = time.perf_counter()
+        for col in list(r['down']):
+            self._rec_release(col, r['pending'].get(col, now))
+        end = max(r['from'] + TICKS, int(self.cursor))
+        self._stop(keep_cursor=True)
+        self.recording = None
+        c = self.chart()
+        placed = r['placed']
+        if not placed:
+            self.app.toast('Nothing recorded')
+            return
+        c.notes = [n for n in c.notes if n in placed or not (r['from'] <= n.tick < end)]
+        a, b = r['from'] // MEASURE + 1, (end - 1) // MEASURE + 1
+        self.last_recorded = (a, b)
+        self.project.recorded = (self.project.recorded or [])[-20:] + [[a, b]]
+        self.sel = set(placed)
+        self.app.toast('Recorded %d steps in measures %d-%d. F: fill the rest of the song in this style' % (len(placed), a, b))
+
+    def feet(self):
+        """Pattern analysis of the open chart (labfeet), cached until the arrows change."""
+        c = self.chart()
+        if not c:
+            return None
+        key = (self.diff, len(c.notes), sum(n.tick * 4 + n.col + n.length for n in c.notes))
+        if self._feet[0] != key:
+            r = labfeet.analyse(c.notes)
+            self._feet = (key, (r, {t for t, _, _ in labfeet.problems(r, c.meter)}))
+        return self._feet[1]
 
     def paste(self):
         if not self.clip:
@@ -647,27 +855,95 @@ class LabScreen:
         """Move where measures start by one beat, keeping every arrow at the same moment in the music."""
         self.checkpoint()
         p = self.project
-        p.offset -= d * 60.0 / p.bpm
-        for c in p.charts:
-            for n in c.notes:
-                n.tick -= d * TICKS
-            c.notes = [n for n in c.notes if n.tick >= 0]
+        p.retime(offset=p.offset - d * 60.0 / p.bpm, keep='music')
         self.reanalyse()
 
     def change_bpm(self, factor=None, delta=None):
         """Change tempo, keeping the first beat where it is (arrows stay on their beats)."""
         self.checkpoint()
         p = self.project
-        p.bpm = round(max(20.0, min(400.0, p.bpm * factor if factor else p.bpm + delta)), 3)
+        p.retime(bpm=p.bpm * factor if factor else p.bpm + delta, keep='grid')
         self.reanalyse()
 
     def change_offset(self, ms):
         self.checkpoint()
-        self.project.offset = round(self.project.offset + ms / 1000.0, 4)
+        self.project.retime(offset=self.project.offset + ms / 1000.0, keep='grid')
         self.reanalyse(delay=True)
 
+    def shift_grid(self, beats):
+        """Move the beat grid (and every arrow not in a recorded measure) earlier (beats > 0) or later in the music."""
+        p = self.project
+        self.checkpoint()
+        moved = p.retime(offset=p.offset + beats * 60.0 / p.bpm, keep='recorded')
+        self.reanalyse()
+        self.app.toast('Beat grid moved %g beat %s%s (Ctrl+Z undoes)' % (abs(beats), 'earlier' if beats > 0 else 'later',
+                                                                          '; %d recorded arrows kept on the music' % moved if moved else ''))
+
+    def align_grid(self):
+        """Move every arrow by the grid check's measured error so the chart sits on the music."""
+        s = self.project.sync or {}
+        if not (s.get('confident') and abs(s.get('lag_ms', 0)) >= 15):
+            return
+        self.checkpoint()
+        self.project.retime(offset=self.project.offset - s['lag_ms'] / 1000.0, keep='grid')
+        self.reanalyse()
+        self.app.toast('Moved every arrow %d ms %s onto the music' % (abs(s['lag_ms']), 'later' if s['lag_ms'] > 0 else 'earlier'))
+
+    def add_break(self, secs):
+        """A grid break at the cursor's measure: from there the music's beat grid is `secs` later (a pause) or
+        earlier (a jump ahead). Arrows after it move with the grid; recorded ones stay on the music."""
+        p = self.project
+        self.checkpoint()
+        beat = float(self.cursor // MEASURE * 4)
+        shifts = [sh for sh in p.shifts if abs(sh[0] - beat) > 1e-6] + [[beat, secs]]
+        p.retime(shifts=shifts, keep='recorded')
+        self.reanalyse()
+        self.app.toast('Grid break at measure %d: %+.3f s (Ctrl+Z undoes)' % (int(beat) // 4 + 1, secs))
+
+    def remove_break(self, beat):
+        p = self.project
+        self.checkpoint()
+        p.retime(shifts=[sh for sh in p.shifts if abs(sh[0] - beat) > 1e-6], keep='recorded')
+        self.reanalyse()
+        self.app.toast('Grid break at measure %d removed' % (int(beat) // 4 + 1))
+
+    def break_near_cursor(self):
+        """A grid break the check found within 30 s of the cursor's measure: (time, seconds, beats)."""
+        p = self.project
+        at = p.time_of_tick(self.cursor // MEASURE * MEASURE)
+        for t, secs, beats in (p.sync or {}).get('breaks') or []:
+            if abs(at - t) <= 30.0 and not any(abs(p.time_of_tick(b * TICKS) - t) <= 30.0 for b, _ in p.shifts):
+                return (t, secs, beats)
+        return None
+
+    def grid_lines(self, p):
+        """What the grid check says, for the inspector: (text, colour) lines."""
+        s = p.sync
+        if not s:
+            return [('chart vs music: not measured yet', COLORS['dim'])]
+        lag = s.get('lag_ms', 0)
+        if s.get('confident') and abs(lag) >= 15:
+            out = [('chart vs music: arrows %d ms %s (sure)' % (abs(lag), 'EARLY' if lag > 0 else 'LATE'), PINK)]
+        elif s.get('confident'):
+            out = [('chart vs music: in sync (%+d ms)' % lag, MINT)]
+        else:
+            out = [('chart vs music: %+d ms, unsure (weak onsets)' % lag, COLORS['dim'])]
+        if s.get('offbeat', 0) >= 0.3:
+            out.append(('beats may be on the OFF-beat (a charter\'s steps fit half a beat away): bar < > by half?', PINK))
+        for t, secs, beats in s.get('breaks') or []:
+            out.append(('beat grid moves %+.3f s (%+.2f beat) near %d:%02d' % (secs, beats, int(t) // 60, int(t) % 60), PINK))
+        if p.shifts:
+            out.append(('grid breaks: ' + ', '.join('m%d %+.3f s' % (int(b) // 4 + 1, v) for b, v in p.shifts), COLORS['text']))
+        return out
+
     def reanalyse(self, delay=False):
-        """The rhythm grid the generator uses depends on BPM and offset, so read it again after changes."""
+        """The rhythm grid depends on BPM, offset and grid breaks, so read it again after changes: at once when
+        the song's frames are cached (tens of ms), else in a Job (a first analysis, about 20 s)."""
+        if self.project.ensure_grid():
+            self.dirty = True
+            self.analysis_due = None
+            self.check_due = time.perf_counter() + 0.5
+            return
         self.analysis_due = time.perf_counter() + (1.5 if delay else 0.4)
 
     def add_video(self, path=None):
@@ -707,6 +983,8 @@ class LabScreen:
             self.app.toast('Cleared %s (Ctrl+Z brings it back)' % simfile.DIFF_NAMES[self.diff])
 
     def playtest(self, from_start=False):
+        if self.recording is not None:
+            self.stop_record()
         c = self.chart()
         if not c or not c.notes:
             self.app.toast('Add some arrows first')
@@ -729,7 +1007,11 @@ class LabScreen:
         p.chat.append(entry)
         if not auto:
             self.chat_retry = 0
-        ctx = labai.context_block(p, self.diff, self.cursor // MEASURE + 1, self.sel_measures())
+        runs = [getattr(self.app.profile, 'runs_dir', None)] if getattr(self.app, 'profile', None) else []
+        player = getattr(getattr(self.app, 'profile', None), 'name', '') or ''
+        p.check_grid(self.chart())                      # the assistant sees the chart measured against the music
+        ctx = labai.context_block(p, self.diff, self.cursor // MEASURE + 1, self.sel_measures(), [r for r in runs if r],
+                                  player=player, sync=p.sync)
         self.chat_req = labai.ChatRequest(self.app.cfg.lab_ai, self.app.cfg.lab_claude_model, p.chat[:-1], ctx, text,
                                           self.app.cfg.claude_code_model)
         self.chat_scroll = 0
@@ -749,6 +1031,7 @@ class LabScreen:
                        'time': time.strftime('%Y-%m-%d %H:%M:%S')})
         self.chat_scroll = 0
         if req.actions:
+            self.check_due = time.perf_counter() + 0.5
             self.save()
         failed = [x for x in log if x.startswith(('could not', 'unknown action', 'skipped'))]
         if (failed or extra) and self.chat_retry < 1 and req.label != 'built-in generator':
@@ -819,6 +1102,11 @@ class LabScreen:
             if box.collidepoint(pos):
                 self.set_chat_focus(True)
             return
+        if self._ruler_rect().collidepoint(pos) and ev.button == 1 and pygame.key.get_mods() & pygame.KMOD_SHIFT:
+            a = min(self.cursor, self.tick_at(pos[1])) // MEASURE * MEASURE
+            b = (max(self.cursor, self.tick_at(pos[1])) // MEASURE + 1) * MEASURE - 1
+            self.select_range(a, b)
+            return
         if self._ruler_rect().collidepoint(pos) and ev.button == 1:
             self.drag = {'mode': 'ruler'}
             self._drag_motion(pos)
@@ -850,8 +1138,11 @@ class LabScreen:
             self.drag = None
             self.cycle_type([note])
             return
-        if mods & pygame.KMOD_SHIFT and note is None:
-            self.drag = {'mode': 'box', 'a': pos, 'b': pos}
+        if mods & pygame.KMOD_SHIFT:
+            if note is None:
+                self.drag = {'mode': 'box', 'a': pos, 'b': pos}      # a click without dragging selects a range
+            else:
+                self.select_range(self.cursor, note.tick)
             return
         if note is not None:
             if mods & pygame.KMOD_CTRL:
@@ -872,6 +1163,16 @@ class LabScreen:
         self.sel = {n}
         self.cursor = tick
         self.drag = {'mode': 'draw', 'note': n, 'start': tick}
+
+    def select_range(self, a, b):
+        """Shift+click: every arrow from the cursor to the clicked spot (Shift+click the beat ruler for whole measures)."""
+        a, b = sorted((int(a), int(b)))
+        c = self.chart()
+        self.sel = {n for n in c.notes if a <= n.tick <= b} if c else set()
+        if self.sel:
+            m = self.sel_measures()
+            self.app.toast('%d arrows in measures %d-%d: Ctrl+C copy, Ctrl+Shift+V paste at every repeat, F fill in this style'
+                           % (len(self.sel), m[0], m[1]))
 
     def _drag_motion(self, pos):
         d = self.drag
@@ -932,6 +1233,9 @@ class LabScreen:
             if not c:
                 return
             (x0, y0), (x1, y1) = d['a'], d['b']
+            if abs(x1 - x0) < u(6) and abs(y1 - y0) < u(6):
+                self.select_range(self.cursor, max(0, self.snap(self.tick_at(y0))))
+                return
             t0, t1 = sorted((self.tick_at(y0), self.tick_at(y1)))
             cols = {cc for cc in range(4) if min(x0, x1) - u(LANE) < u(FIELD_X) + cc * u(LANE) < max(x0, x1)}
             picked = {n for n in c.notes if n.col in cols and t0 - 2 <= n.tick <= t1 + 2}
@@ -942,9 +1246,10 @@ class LabScreen:
 
     # ================================================================== playback
 
-    def toggle_play(self):
+    def toggle_play(self, back=False):
+        """Space: play from the cursor / stop where the music is. Shift+Space stops and goes back to where it started."""
         if self.playing:
-            self._stop()
+            self._stop(keep_cursor=not back)
         else:
             self._start_play(self.cursor)
 
@@ -995,7 +1300,9 @@ class LabScreen:
             self.video = None
         if not keep_cursor:
             self.cursor = self.snap(self.play_from_tick)
-            self.keep_visible()
+        else:
+            self.cursor = max(0, int(self.cursor) // TICKS * TICKS)     # the beat where it stopped
+        self.keep_visible()
 
     # ================================================================== update
 
@@ -1018,15 +1325,35 @@ class LabScreen:
             elif self.job_kind == 'video':
                 self.app.toast('Video added: it plays behind the arrows in the song and in this preview')
             elif self.job_kind == 'analyse':
+                self.dirty = True
                 self.app.toast('Rhythm re-read at %.2f BPM' % self.project.bpm)
         if self.mode != 'edit':
             return
         p = self.project
+        if self.rec_countdown is not None and time.perf_counter() >= self.rec_countdown:
+            self.rec_countdown = None
+            self._start_play(self.recording['from'])
+        if self.recording is not None and self.recording['pending']:
+            debounce = getattr(self.app.cfg, 'input_debounce_ms', 30) / 1000.0
+            for col, at in list(self.recording['pending'].items()):
+                if time.perf_counter() - at > debounce:
+                    self._rec_release(col, at)
+        if self.recording is not None and self.rec_countdown is None and not self.playing:
+            self.stop_record()                   # the song ended
         due = getattr(self, 'analysis_due', None)
         if due and time.perf_counter() >= due and not (self.job and not self.job.done):
             self.analysis_due = None
-            bpm, off = p.bpm, p.offset
-            self.job, self.job_kind = Job(lambda job: _analyse_into(job, p, bpm, off)), 'analyse'
+            bpm, off, shifts = p.bpm, p.offset, [list(x) for x in p.shifts]
+            mode = self.app.cfg.lab_lyrics
+            self.job, self.job_kind = Job(lambda job: _analyse_into(job, p, bpm, off, mode, shifts)), 'analyse'
+        due = getattr(self, 'check_due', None)
+        if due and time.perf_counter() >= due and not (self.job and not self.job.done):
+            th = getattr(self, 'check_thread', None)
+            if th is None or not th.is_alive():
+                self.check_due = None
+                chart = self.chart()
+                self.check_thread = threading.Thread(target=lambda: p.check_grid(chart), daemon=True)
+                self.check_thread.start()
         if self.chat_req is not None and self.chat_req.done:
             self._finish_chat()
         if self.playing:
@@ -1164,6 +1491,10 @@ class LabScreen:
         x += u(94)
         self.button(surf, pygame.Rect(x, u(10), u(96), u(36)), 'Playtest', self.playtest, size=15, color=PINK)
         x += u(102)
+        rec = self.recording is not None
+        self.button(surf, pygame.Rect(x, u(10), u(84), u(36)), '● REC' if rec else 'Record', self.start_record,
+                    active=rec, size=15, color=(255, 90, 90))
+        x += u(90)
         self.button(surf, pygame.Rect(x, u(10), u(62), u(36)), 'Undo', self.undo, size=14, enabled=bool(self.undo_stack))
         x += u(68)
         self.button(surf, pygame.Rect(x, u(10), u(62), u(36)), 'Redo', self.redo, size=14, enabled=bool(self.redo_stack))
@@ -1287,6 +1618,12 @@ class LabScreen:
             pygame.draw.line(surf, (40, 46, 74), (x, field.y), (x, field.bottom), 1)
         size = u(LANE - 6)
         pad = (u(LANE) - size) // 2
+        feet = self.feet() if c else None
+        if feet:
+            for t in feet[1]:                       # arrows official charts avoid at this level (see PATTERNS)
+                if top_t <= t <= bot_t:
+                    y = int(self.y_of(t))
+                    pygame.draw.polygon(surf, (255, 90, 90), [(field.x - u(4), y - u(7)), (field.x + u(6), y), (field.x - u(4), y + u(7))])
         if c:
             for n in c.notes:
                 if n.end < top_t or n.tick > bot_t:
@@ -1336,6 +1673,13 @@ class LabScreen:
         # cursor
         cy = int(self.y_of(self.cursor))
         pygame.draw.line(surf, MINT if self.playing else COLORS['accent'], (field.x - u(4), cy), (field.right + u(4), cy), max(2, u(3)))
+        if self.recording is not None:
+            if self.rec_countdown is not None:
+                left = max(0, int(self.rec_countdown - time.perf_counter()) + 1)
+                gfx.blit_text(surf, str(left), 96, (field.centerx, field.centery), (255, 90, 90), True, 'center')
+                gfx.blit_text(surf, 'get on the pad', 20, (field.centerx, field.centery + u(70)), COLORS['text'], True, 'center')
+            ry = int(self.y_of(self.recording['from']))
+            pygame.draw.line(surf, (255, 90, 90), (field.x, ry), (field.right, ry), max(2, u(3)))
         if self.drag and self.drag['mode'] == 'box':
             (x0, y0), (x1, y1) = self.drag['a'], self.drag['b']
             box = pygame.Rect(min(x0, x1), min(y0, y1), abs(x1 - x0), abs(y1 - y0))
@@ -1378,6 +1722,26 @@ class LabScreen:
                 pygame.draw.line(surf, (110, 120, 160), (r.x, y), (r.x + u(22), y), max(1, u(2)))
                 if self.ppb() >= u(40):
                     gfx.blit_text(surf, str(b % 4 + 1), 11, (r.x + u(26), y), (130, 140, 175), False, 'midleft')
+        # held notes (freeze spots) along the right edge, lyric lines where they start
+        for tick, length in (p.analysis or {}).get('held') or []:
+            if tick + length >= top_t and tick <= bot_t:
+                y0, y1 = int(self.y_of(tick)), int(self.y_of(tick + length))
+                pygame.draw.rect(surf, (120, 255, 200), (r.right - u(7), y0, u(4), max(u(3), y1 - y0)), border_radius=u(2))
+        for t_s, words in (p.lyrics or {}).get('lines') or []:
+            tick = p.tick_of_time(t_s)
+            if top_t <= tick <= bot_t:
+                y = int(self.y_of(tick))
+                label = gfx.text(words, 11, (255, 232, 150), True)
+                w = min(label.get_width(), r.w - u(40))
+                surf.blit(self.app.shade(170, (w + u(6), label.get_height())), (r.x + u(30), y - label.get_height() // 2))
+                surf.blit(label, (r.x + u(33), y - label.get_height() // 2), pygame.Rect(0, 0, w, label.get_height()))
+        # grid breaks (the music's beat grid moves here: a pause or a jump ahead in the chart)
+        for b, v in p.shifts:
+            tick = int(b * TICKS)
+            if top_t <= tick <= bot_t:
+                y = int(self.y_of(tick))
+                pygame.draw.line(surf, PINK, (r.x, y), (r.right, y), max(1, u(2)))
+                gfx.blit_text(surf, 'grid %+.3f s' % v, 11, (r.right - u(4), y + u(2)), PINK, True, 'topright')
         # song start / end
         for t_s, label in ((0.0, 'song starts'), ((p.analysis or {}).get('length', 0), 'song ends')):
             if t_s <= 0 and label == 'song ends':
@@ -1418,8 +1782,23 @@ class LabScreen:
                      ('÷2', lambda: self.change_bpm(factor=0.5), False), ('×2', lambda: self.change_bpm(factor=2.0), False)])
         row_buttons([('-5ms', lambda: self.change_offset(-5), False), ('+5ms', lambda: self.change_offset(5), False),
                      ('bar <', lambda: self.shift_downbeat(-1), False), ('bar >', lambda: self.shift_downbeat(1), False)])
-        gfx.blit_text(surf, 'bar < >  moves where measures start by a beat', 11, (x, y - u(3)), COLORS['dim'])
-        y += u(14)
+        row_buttons([('grid -½ beat', lambda: self.shift_grid(-0.5), False), ('grid +½ beat', lambda: self.shift_grid(0.5), False)])
+        gfx.blit_text(surf, 'bar < > moves measure starts by a beat; grid ±½ moves the beat grid (arrows follow, recorded ones stay)',
+                      11, (x, y - u(3)), COLORS['dim'], max_w=w)
+        y += u(26)
+        for line, colr in self.grid_lines(p):
+            gfx.blit_text(surf, line, 11, (x, y), colr, max_w=w)
+            y += u(15)
+        sync = p.sync or {}
+        if sync.get('confident') and abs(sync.get('lag_ms', 0)) >= 15:
+            row_buttons([('Align chart to music (%d ms %s)' % (abs(sync['lag_ms']), 'later' if sync['lag_ms'] > 0 else 'earlier'),
+                          self.align_grid, False)])
+        brk = self.break_near_cursor()
+        if brk:
+            row_buttons([('Grid break at cursor (%+.3f s)' % brk[1], lambda secs=brk[1]: self.add_break(secs), False)])
+        if p.shifts:
+            row_buttons([('Remove break m%d' % (int(b) // 4 + 1), (lambda bb=b: self.remove_break(bb)), False)
+                         for b, _ in p.shifts[:2]])
         row_buttons([('Add video' if not p.video else 'Change video', lambda: self.add_video(), False)])
 
         head('CHART  %s' % simfile.DIFF_NAMES[self.diff])
@@ -1434,8 +1813,27 @@ class LabScreen:
         for line in lines:
             gfx.blit_text(surf, line, 12, (x, y), COLORS['text'], max_w=w)
             y += u(17)
-        y += u(4)
+        feet = self.feet()
+        if feet and feet[0]['counts']:
+            shown = [(k, v) for k, v in sorted(feet[0]['counts'].items(), key=lambda kv: -kv[1])
+                     if k in ('stairs', 'candle', 'crossover', 'jack', 'drill', 'freeze taps', 'double freeze')][:4]
+            if shown:
+                gfx.blit_text(surf, '  '.join('%s %d' % kv for kv in shown), 11, (x, y), COLORS['dim'], max_w=w)
+                y += u(15)
+            bad = {}
+            for t, name, _ in labfeet.problems(feet[0], c.meter):
+                bad[name] = bad.get(name, 0) + 1
+            if bad:
+                gfx.blit_text(surf, 'hard for level %d: %s (red marks)' % (c.meter, ', '.join('%d %s' % (v, k) for k, v in bad.items())),
+                              11, (x, y), (255, 120, 120), max_w=w)
+                y += u(15)
+        ly = p.lyrics or {}
+        gfx.blit_text(surf, 'lyrics: %s' % (('%d lines, %s' % (len(ly['lines']), ly['source'])) if ly.get('lines')
+                                            else ly.get('why') or 'none yet'), 11, (x, y), COLORS['dim'], max_w=w)
+        y += u(19)
         row_buttons([('Generate', self.generate_builtin, False), ('Clear', self.clear_chart, False)])
+        row_buttons([('Record  R', self.start_record, self.recording is not None), ('Fill in style  F', self.fill_style, False)])
+        row_buttons([('Paste at repeats', self.paste_at_repeats, False)])
 
         head('ARROWS  %s' % ('(%d selected)' % len(self.sel) if self.sel else '(none selected)'))
         kinds = {n.kind for n in self.sel}
@@ -1458,7 +1856,9 @@ class LabScreen:
                       (x, y), COLORS['text'], max_w=w)
         y += u(22)
         help_lines = ['click: arrow · drag down: freeze', 'drag arrow: move · right click: delete', 'double click: type · Shift+drag: select',
-                      '1-4 place · hold + ↑↓ freeze', 'Space play · P playtest here', 'Ctrl+Z undo · Tab difficulty']
+                      'Shift+click: select to cursor (ruler: measures)', 'Ctrl+C / Ctrl+V · Ctrl+Shift+V: at repeats',
+                      'R: record from the pad · F: fill empty measures in that style (Shift+F: all)', '1-4 place · hold + ↑↓ freeze',
+                      'Space play/stop here · Shift+Space: back', 'P playtest here · Ctrl+Z undo · Tab difficulty']
         for line in help_lines:
             if y > panel.bottom - u(16):
                 break

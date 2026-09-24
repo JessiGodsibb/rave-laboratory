@@ -17,6 +17,7 @@ import time
 
 import library
 import paths
+import settings
 from settings import PERSONAL
 
 ROOT = os.path.join(paths.DATA, 'profiles')
@@ -53,6 +54,10 @@ class Profile:
         self.dir = os.path.join(ROOT, pid)
         self.data = _read_json(os.path.join(self.dir, 'profile.json'), {'id': pid, 'name': pid, 'settings': {}})
         self.data.setdefault('settings', {})
+        if self.data.get('layout') != settings.LAYOUT and os.path.isdir(self.dir):
+            settings.migrate_layout(self.data['settings'])
+            self.data['layout'] = settings.LAYOUT
+            self.save()
 
     @property
     def name(self):

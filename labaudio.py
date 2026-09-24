@@ -1,10 +1,20 @@
 """Lab mode audio: bring a song or music video into Songs/Rave Lab/, then find its tempo and beat grid.
 
 import_media()  copies/converts the file (videos: audio pulled out to .ogg, video kept for the background)
-analyse()       BPM, offset, loudness per measure, onset strength on a 16th-note grid, repeated measures
+frames()        everything about the audio that does not depend on the beat grid (onset envelope, DDC step
+                placement scores, note onsets, held notes, loudness, chroma), computed once per song file and
+                cached in data/lab-cache
+regrid()        the 16th-note grid for one timing (BPM, offset, grid breaks): onset strength, loudness per
+                measure, repeated measures, DDC scores, note onsets, held notes, chroma. Fast (tens of ms), so
+                the grid is re-read every time the timing changes and can never be stale.
+analyse()       first look at a song: tempo (detect_tempo), beat and downbeat (labbeat.py, checked against
+                official charts), then regrid()
+grid_check()    the chart's beats against the audio's onsets (like chartsync), plus where the beat grid seems
+                to move part-way through the song (mashups, edits)
 
 Everything goes through a separate ffmpeg process, like chartsync and wavestrip, so the game's audio never stutters.
 """
+import hashlib
 import os
 import re
 import shutil
@@ -15,6 +25,9 @@ import numpy as np
 import bgvideo
 import chartstats
 import chartsync
+import ddcplace
+import labbeat
+import labcues
 import simfile
 import wavestrip
 
@@ -26,6 +39,10 @@ AUDIO_EXTS = ('.ogg', '.mp3', '.wav', '.flac', '.m4a', '.aac', '.opus', '.wma', 
 KEEP_AUDIO = ('.ogg', '.mp3', '.wav')        # pygame and OutFox both play these as they are
 VIDEO_EXTS = bgvideo.VIDEO_EXTS
 _FLAGS = (subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS) if os.name == 'nt' else 0
+# Audio pulled out of a video keeps the container's start time (an mp4's edit list: 39 ms on one import here), and
+# pygame's music.play(start=t) then seeks that much early on every play from the middle of the song, while a play
+# from the start is exact. Restamping the audio to start at 0 makes seeks land where the chart expects them.
+AUDIO_FILTER = 'aresample=async=1:first_pts=0'
 
 
 def _ff(args):
@@ -87,10 +104,11 @@ def import_media(path, status=lambda s: None):
         status('Copying the song')
         info['music'] = 'song' + ext
         shutil.copy2(path, os.path.join(folder, info['music']))
+        fix_audio_start(os.path.join(folder, info['music']))     # an .ogg made from a video elsewhere seeks early
     else:
         status('Pulling the audio out of the video' if kind == 'video' else 'Converting the song to .ogg')
         info['music'] = 'song.ogg'
-        if not _ff(['-i', path, '-vn', '-sn', '-c:a', 'libvorbis', '-q:a', '6', os.path.join(folder, 'song.ogg')]):
+        if not _ff(['-i', path, '-vn', '-sn', '-af', AUDIO_FILTER, '-c:a', 'libvorbis', '-q:a', '6', os.path.join(folder, 'song.ogg')]):
             shutil.rmtree(folder, ignore_errors=True)
             if kind == 'video':
                 raise RuntimeError('that video has no sound track. Import the song first, then use Add video in the editor')
@@ -144,11 +162,7 @@ def _band_flux(spec, freqs, n, lo, hi, hop):
     return d / (d.std() or 1.0)
 
 
-def envelopes(path):
-    """Onset strength (all bands) plus snare/hi-hat band onsets, 5 ms apart.
-    The second one tells the beat from the off-beat: on 10 official DDR songs the 150-500 Hz and
-    2-8 kHz bands hit harder on the beat every time, while kick-drum bands did not."""
-    a, rate = chartsync._decode(path)
+def _envelopes_from(a, rate):
     hop = chartsync.HOP
     env, dt = chartsync._onset_envelope_from(a, rate)
     spec = np.fft.rfft(a)
@@ -159,8 +173,18 @@ def envelopes(path):
     return env[:n], beat[:n], dt
 
 
-def detect_tempo(env, dt, bass=None):
-    """(bpm, time of a beat in seconds). Songs are assumed to keep one tempo; the editor can change it."""
+def envelopes(path):
+    """Onset strength (all bands) plus snare/hi-hat band onsets, 5 ms apart.
+    The second one tells the beat from the off-beat: on 10 official DDR songs the 150-500 Hz and
+    2-8 kHz bands hit harder on the beat every time, while kick-drum bands did not."""
+    a, rate = chartsync._decode(path)
+    return _envelopes_from(a, rate)
+
+
+def _detect(env, dt, bass=None):
+    """(bpm, comb phase, phase) in seconds: the comb's strongest beat phase, and the same phase flipped to the
+    other half-beat when the snare/hi-hat bands say the comb picked the off-beat. Songs are assumed to keep one
+    tempo; the editor can change it."""
     x = env - env.mean()
     lo_lag, hi_lag = int(60.0 / 220 / dt), int(60.0 / 60 / dt)
     f = np.fft.rfft(x, n=1 << int(np.ceil(np.log2(len(x) * 2))))
@@ -192,7 +216,7 @@ def detect_tempo(env, dt, bass=None):
             if s >= best['s'] * 0.97:
                 bpm, best['phase'] = snap, ph
                 break
-    phase = best['phase']
+    comb = phase = best['phase']
     if bass is not None:
         # the strongest pulse overall is sometimes the off-beat; snares and hi-hats settle it
         p = 60.0 / bpm
@@ -201,62 +225,165 @@ def detect_tempo(env, dt, bass=None):
         off = bass[np.abs(((t - phase) % p) - p / 2) < 0.025].mean()
         if off > on:
             phase = (phase + p / 2) % p
-    return float(bpm), float(phase)
+    return float(bpm), float(comb), float(phase)
 
 
-def analyse(music_path, status=lambda s: None, bpm=None, offset=None):
-    """Find the beat grid, or (with bpm and offset) just re-read the rhythm on a grid the player set."""
-    status('Listening for the beat')
-    if bpm:
-        env, dt = chartsync._onset_envelope(music_path)
-    else:
-        env, bass, dt = envelopes(music_path)
-        bpm, phase = detect_tempo(env, dt, bass)
-    spb = 60.0 / bpm
-    status('Reading loudness and pitch')
+def detect_tempo(env, dt, bass=None):
+    """(bpm, time of a beat in seconds). Songs are assumed to keep one tempo; the editor can change it."""
+    bpm, _, phase = _detect(env, dt, bass)
+    return bpm, phase
+
+
+# ---------------------------------------------------------------------------- per-frame cache
+
+CACHE_DIR = os.path.join(paths.DATA, 'lab-cache')
+FRAMES_VERSION = 1
+GRID_VERSION = 3            # bump when regrid() changes, so grids saved by older versions are read again
+_MEM = {}                   # cache key -> frames of the song opened last
+
+
+def _cache_key(path):
+    try:
+        st = os.stat(path)
+        sig = '%s|%d|%d|%d' % (os.path.abspath(path).lower(), st.st_size, int(st.st_mtime), FRAMES_VERSION)
+    except OSError:
+        sig = '%s|%d' % (os.path.abspath(path).lower(), FRAMES_VERSION)
+    return hashlib.sha1(sig.encode('utf-8')).hexdigest()
+
+
+def has_frames(music_path):
+    """True when regrid() can run at once (the song's per-frame data is cached)."""
+    if not music_path:
+        return False
+    key = _cache_key(music_path)
+    return key in _MEM or os.path.isfile(os.path.join(CACHE_DIR, key + '.npz'))
+
+
+def frames(music_path, status=lambda s: None, build=True):
+    """Everything about the audio that does not depend on the beat grid, computed once per song file and kept in
+    data/lab-cache (about 350 KB per song) and in memory: the onset envelope and snare/hi-hat band flux (5 ms),
+    DDC step placement scores for all five difficulties (10 ms), note onsets and held notes (labcues), plus the
+    waveform strip's loudness and chroma (wavestrip, its own cache). regrid() turns these into the 16th-note
+    grid for any timing in tens of milliseconds, so the grid can never be older than the offset it was read for.
+    With build=False returns None instead of decoding (a first analysis takes about 20 s: run it in a Job)."""
+    key = _cache_key(music_path)
+    fr = _MEM.get(key)
+    if fr is not None:
+        return fr
+    path = os.path.join(CACHE_DIR, key + '.npz')
+    fr = None
+    if os.path.isfile(path):
+        try:
+            with np.load(path) as z:
+                fr = _thaw({k: z[k] for k in z.files})
+        except Exception:
+            fr = None
+    if fr is None:
+        if not build:
+            return None
+        fr = _build_frames(music_path, status)
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        tmp = path[:-4] + '.tmp.npz'
+        np.savez_compressed(tmp, **_freeze(fr))
+        os.replace(tmp, path)
     wave = wavestrip.analyse(music_path) or {}
-    loud = wave.get('env')
-    length = len(env) * dt
-    if offset is not None:
-        return _rhythm(env, dt, loud, wave, bpm, -offset, length)
-    beat_time = phase + chartsync.DETECTOR_BIAS_MS / 1000.0
-    # which beat of four is "1": where the music gets suddenly louder (new sections start on a downbeat).
-    # Right on 16 of 21 official charts; the loudest-onset beat alone was right on 10.
-    beats = beat_time + np.arange(int((length - beat_time) / spb)) * spb
-    if loud is not None and len(loud) and len(beats) > 8:
-        per_beat = np.array([loud[int(t / 0.01):int((t + spb) / 0.01)].mean() if int(t / 0.01) < len(loud) else 0.0
-                             for t in beats])
-        rise = np.diff(per_beat)
-        votes = np.zeros(4)
-        for i in np.argsort(rise)[::-1][:8]:
-            votes[(i + 1) % 4] += rise[i]
-        down = int(np.argmax(votes))
-    else:
-        strength = np.array([_peak(env, dt, t) for t in beats])
-        down = int(np.argmax([strength[k::4].mean() if len(strength[k::4]) else 0 for k in range(4)]))
-    t_down = beat_time + down * spb
-    t0 = t_down - np.ceil(t_down / (4 * spb)) * 4 * spb          # beat 0 at or just before the music starts
-    return _rhythm(env, dt, loud, wave, bpm, t0, length)
+    fr['loud'] = np.asarray(wave.get('env', np.zeros(0)), np.float32)
+    fr['pitch_class'] = wave.get('pitch_class')
+    fr['pitch_strength'] = wave.get('pitch_strength')
+    fr['main_note'] = wave.get('main_note')
+    fr['key'] = str(wave.get('key', ''))
+    _MEM.clear()                        # the DDC scores are large; keep one song
+    _MEM[key] = fr
+    return fr
 
 
-def _rhythm(env, dt, loud, wave, bpm, t0, length):
-    spb = 60.0 / bpm
-    offset = round(-t0, 3)
-    measures = int(np.ceil((length - t0) / (4 * spb)))
+def _build_frames(music_path, status):
+    status('Listening to the song')
+    a, rate = chartsync._decode(music_path)
+    env, beat, dt = _envelopes_from(a, rate)
+    fr = {'env': env.astype(np.float32), 'beat': beat.astype(np.float32), 'dt': float(dt), 'length': float(len(env) * dt)}
+    af = (a / 32768.0).astype(np.float32)
+    if rate == ddcplace.RATE and len(af) and ddcplace.available():
+        status('Reading where a charter would put steps')
+        fr['sal'] = ddcplace.salience(af, difficulties=range(len(ddcplace.DIFFICULTIES))).astype(np.float32)
+    if rate == labcues.RATE:
+        status('Listening for notes and held notes')
+        c = labcues.cues(af, rate)
+        if c:
+            fr['cue_env'] = np.asarray(c['env'], np.float32)
+            fr['held'] = np.array(c['held'] or np.zeros((0, 3)), np.float32).reshape(-1, 3)
+    return fr
+
+
+_HALF = ('env', 'beat', 'sal', 'cue_env')          # stored as float16: plenty for scores in 0..20
+
+
+def _freeze(fr):
+    return {k: (np.asarray(v, np.float16) if k in _HALF else np.asarray(v))
+            for k, v in fr.items() if k not in ('loud', 'pitch_class', 'pitch_strength', 'main_note', 'key')}
+
+
+def _thaw(fr):
+    return {k: (v.astype(np.float32) if k in _HALF else v.item() if v.ndim == 0 else v) for k, v in fr.items()}
+
+
+# ---------------------------------------------------------------------------- the grid
+
+def song_timing(bpm, offset, shifts=()):
+    """simfile.Timing for a Lab project: one BPM, an offset, and grid breaks [(beat, seconds)]: where the music's
+    beat grid moves (a mashup's edited gap, a pause). seconds > 0 is a pause (a STOP in the chart), < 0 a jump
+    ahead (a WARP), so the chart beats after the break stay on the music's beats."""
+    stops = [(float(b), float(s)) for b, s in (shifts or ()) if s > 0]
+    warps = [(float(b), -float(s) * bpm / 60.0) for b, s in (shifts or ()) if s < 0]
+    return simfile.Timing(offset, [(0.0, bpm)], stops=stops, warps=warps)
+
+
+def timing_sig(timing):
+    """What regrid() depends on: (bpm, offset, shifts)."""
+    bpm = float(timing.bpms[0][1])
+    shifts = [[float(b), round(float(v), 3)] for b, v in timing.stops]
+    shifts += [[float(b), -round(float(w) * 60.0 / bpm, 3)] for b, w in timing.warps]
+    return bpm, round(float(timing.offset), 3), sorted(shifts)
+
+
+def grid_matches(an, timing):
+    """Was this analysis dict read for this timing (and by this version of regrid)?"""
+    if not an or an.get('v') != GRID_VERSION:
+        return False
+    bpm, offset, shifts = timing_sig(timing)
+    mine = [[round(float(b), 3), round(float(s), 3)] for b, s in (an.get('shifts') or [])]
+    return (abs(float(an.get('bpm', 0)) - bpm) < 1e-3 and abs(float(an.get('offset', 1e9)) - offset) < 6e-4
+            and mine == [[round(b, 3), round(s, 3)] for b, s in shifts])
+
+
+def _times(timing, beats):
+    return np.array([timing.time_at(float(b)) for b in beats], np.float64)
+
+
+def regrid(fr, timing, status=lambda s: None):
+    """The 16th-note grid for one timing, from the per-frame data: what the generator, the assistant and the
+    editor read. Keys: bpm, offset, shifts, v, length, measures, grid [measures][16] onset strength, loudness
+    per measure, same_as (measure that sounds the same, or -1), key, sample_start, chroma [measures][12],
+    pitch [measures][16] (main note), ddc [measures][16][5] step placement scores, notes [measures][16] note
+    onsets, held [[tick, length]] held notes; _notes_env (not saved) for lining up lyrics."""
+    env, dt, length = fr['env'], fr['dt'], fr['length']
+    bpm, offset, shifts = timing_sig(timing)
+    measures = max(1, int(np.ceil(max(0.0, timing.beat_at(length)) / 4.0)))
+    slot_beats = np.arange(measures * 16) / 4.0
+    times = _times(timing, slot_beats)
+    m_start = times[::16]
+    m_end = np.append(m_start[1:], timing.time_at(measures * 4.0))
     # 16th-note onset strength, normalised against the song's own busy parts
-    grid = np.zeros((measures, 16), np.float32)
-    for m in range(measures):
-        for k in range(16):
-            grid[m, k] = _peak(env, dt, t0 + (m * 4 + k / 4.0) * spb, 0.02)
-    # against the busy parts nearby, so a quiet intro still shows where its beats are
+    grid = np.array([_peak(env, dt, t, 0.02) for t in times], np.float32).reshape(measures, 16)
     overall = float(np.percentile(grid[grid > 0], 95)) if (grid > 0).any() else 1.0
-    local = np.array([np.percentile(grid[max(0, m - 4):m + 5], 95) for m in range(measures)]) if measures else np.zeros(0)
-    grid /= np.maximum(local, overall * 0.3)[:, None] if measures else 1.0
+    local = np.array([np.percentile(grid[max(0, m - 4):m + 5], 95) for m in range(measures)])
+    grid /= np.maximum(local, overall * 0.3)[:, None]
     grid = np.minimum(grid, 1.5)
+    loud = fr.get('loud')
     loudness = np.zeros(measures, np.float32)
     if loud is not None and len(loud):
         for m in range(measures):
-            a, b = int((t0 + m * 4 * spb) / 0.01), int((t0 + (m + 1) * 4 * spb) / 0.01)
+            a, b = int(m_start[m] / 0.01), int(m_end[m] / 0.01)
             seg = loud[max(0, a):max(0, min(len(loud), b))]
             loudness[m] = float(seg.mean()) if len(seg) else 0.0
     # measures that sound like an earlier one (same rhythm shape), for reusing patterns when the music repeats
@@ -267,12 +394,193 @@ def _rhythm(env, dt, loud, wave, bpm, t0, length):
             if loudness[m] > 0.1 and abs(loudness[m] - loudness[j]) < 0.25 and grid[m] @ grid[j] / (norms[m] * norms[j]) > 0.93:
                 same_as[m] = same_as[j] if same_as[j] >= 0 else j
                 break
-    notes = wave.get('main_note')
-    sample = _loudest_window(loud, 15.0) if loud is not None else max(0.0, length * 0.35)
-    return {'bpm': bpm, 'offset': offset, 'length': round(length, 2), 'measures': measures,
-            'grid': grid.round(3).tolist(), 'loudness': loudness.round(3).tolist(), 'same_as': same_as,
-            'key': str(wave.get('key', '')), 'sample_start': round(sample, 2),
-            'pitch': _pitch_per_16th(notes, t0, spb, measures) if notes is not None else []}
+    sample = _loudest_window(loud, 15.0) if loud is not None and len(loud) else max(0.0, length * 0.35)
+    chroma = labcues.chroma_between(fr.get('pitch_class'), fr.get('pitch_strength'), wavestrip.PITCH_STEP, m_start, m_end)
+    notes = fr.get('main_note')
+    an = {'bpm': bpm, 'offset': offset, 'shifts': shifts, 'v': GRID_VERSION, 'length': round(length, 2), 'measures': measures,
+          'grid': grid.round(3).tolist(), 'loudness': loudness.round(3).tolist(), 'same_as': same_as,
+          'key': fr.get('key', ''), 'sample_start': round(sample, 2), 'chroma': chroma.round(2).tolist(),
+          'pitch': _pitch_at(notes, times, measures) if notes is not None else []}
+    sal = fr.get('sal')
+    if sal is not None and len(sal):
+        an['ddc'] = ddc_slots_at(sal, times).round(3).tolist()
+    cue = fr.get('cue_env')
+    if cue is not None and len(cue):
+        an['notes'] = labcues.slots_at(cue, times).round(3).tolist()
+        an['held'] = []
+        for s, e, _ in fr.get('held', []):
+            if e <= m_start[0]:
+                continue
+            b0, b1 = timing.beat_at(float(s)), timing.beat_at(float(e))
+            an['held'].append([int(round(b0 * 4)) * 12, max(12, int(round((b1 - b0) * 4)) * 12)])
+        an['_notes_env'] = cue
+    return an
+
+
+def ddc_slots_at(sal, times):
+    """Placement scores [difficulties, frames at 100 Hz] at slot times -> [measures, 16, difficulties], each slot
+    taking the highest score from 10 ms before to 20 ms after it (the model's peaks sit on the step or just after)."""
+    f = np.round(np.asarray(times) * ddcplace.FRAME_RATE).astype(int)
+    out = np.zeros((len(f), sal.shape[0]), np.float32)
+    for shift in (-1, 0, 1, 2):
+        ff = f + shift
+        ok = (ff >= 0) & (ff < sal.shape[1])
+        out[ok] = np.maximum(out[ok], sal[:, ff[ok]].T)
+    return out.reshape(len(f) // 16, 16, sal.shape[0])
+
+
+def ddc_slots(sal, t0, spb, measures):
+    """The same on a plain grid (labtrain.py)."""
+    return ddc_slots_at(sal, t0 + np.arange(measures * 16) / 4.0 * spb)
+
+
+def analyse(music_path, status=lambda s: None, bpm=None, offset=None, shifts=None):
+    """First look at a song (bpm and offset None): tempo, then the beat and the downbeat by labbeat.grid_start,
+    which was right on 77% of official charts against 62% for loudness alone (`python labtrain.py grid`).
+    With a bpm and offset (and grid breaks): just the grid for that timing. Returns regrid()'s dict plus
+    'grid_info' (how sure the beat/off-beat choice was) on a first look."""
+    fr = frames(music_path, status)
+    info = None
+    if bpm is None or offset is None:
+        status('Listening for the beat')
+        bpm_d, comb, flux = _detect(fr['env'], fr['dt'], fr['beat'])
+        bpm = float(bpm) if bpm else bpm_d
+        t0, info = labbeat.grid_start(bpm, comb, fr['length'], fr.get('sal'), fr.get('loud'), fr.get('pitch_class'),
+                                      fr.get('pitch_strength'), flux_phase=flux)
+        offset, shifts = round(-t0, 3), []
+    status('Reading the rhythm')
+    an = regrid(fr, song_timing(float(bpm), float(offset), shifts or []), status)
+    if info:
+        an['grid_info'] = {'source': info.get('source', ''), 'margin': round(float(info.get('margin', 0.0)), 3),
+                           'downbeat_votes': info.get('votes', {})}
+    return an
+
+
+# ---------------------------------------------------------------------------- checks
+
+def grid_lag(fr, timing, note_times=()):
+    """The chart against the audio, chartsync.measure's way but from the cached onset envelope: how many ms the
+    beats (and the chart's notes, when given) sit after the onsets. lag > 0: the arrows come early; move them
+    later with offset -= lag/1000. 'confident' follows chartsync's rules."""
+    env, dt, length = fr['env'], fr['dt'], fr['length']
+    bpm = timing.bpms[0][1]
+    first = max(0.0, timing.beat_at(0.0))
+    beats = _times(timing, np.arange(int(first), int(timing.beat_at(length)) + 1))
+    beats = beats[(beats >= 0) & (beats < length)]
+    reach = int(min(120, 0.4 * 60000.0 / max(bpm, 1.0)))
+    lags = np.arange(-reach, reach + 1) / 1000.0
+
+    def best(times):
+        scores = []
+        for lag in lags:
+            i = np.round((times + lag) / dt).astype(int)
+            i = i[(i >= 0) & (i < len(env))]
+            scores.append(env[i].mean() if len(i) else 0.0)
+        scores = np.array(scores)
+        k = int(np.argmax(scores))
+        return lags[k] * 1000.0, float(scores[k] / (np.median(scores) or 1.0))
+    if len(beats) < 8:
+        return {'lag_ms': 0, 'confident': False, 'reason': 'too short'}
+    lag_beats, strength_b = best(beats)
+    ntimes = np.array(sorted({round(float(t), 4) for t in note_times if 0 <= t < length}))
+    if len(ntimes) >= 30:
+        lag_notes, strength = best(ntimes)
+    else:
+        lag_notes, strength = lag_beats, strength_b
+    lag = (lag_beats + lag_notes) / 2.0 + chartsync.DETECTOR_BIAS_MS
+    agree = abs(lag_beats - lag_notes)
+    confident = ((agree <= 20 and strength >= 1.5) or (agree <= 5 and strength >= 1.3)) \
+        and abs(lag) <= 90 and abs(lag_notes) < reach - 2 and abs(lag_beats) < reach - 2
+    return {'lag_ms': int(round(lag)), 'confident': bool(confident), 'beats_ms': int(round(lag_beats)),
+            'notes_ms': int(round(lag_notes)), 'strength': round(strength, 2)}
+
+
+def window_shifts(fr, timing, window=20.0, step=0.005):
+    """Does the beat grid hold through the whole song? For each `window` seconds: how far (s) DDC's step scores
+    say the music's beats are from the chart's beats, searched over a whole beat, plus a confidence (peak over
+    median score; below 1.5 the window has too few steps to say). [(start, shift, conf)]. A mashup or an edited
+    gap shows as a jump that then holds (labbeat.grid_breaks); on official songs 89% of confident windows agree
+    with the whole song within 15 ms."""
+    sal = fr.get('sal')
+    length = fr['length']
+    if sal is None or not len(sal) or length <= 0:
+        return []
+    bpm = timing.bpms[0][1]
+    spb = 60.0 / bpm
+    beats = _times(timing, np.arange(int(max(0.0, timing.beat_at(0.0))), int(timing.beat_at(length)) + 1))
+    offs = np.arange(-0.5 * spb, 0.5 * spb, step)
+    out = []
+    for a in np.arange(0.0, length - window / 2, window):
+        kk = beats[(beats >= a) & (beats < a + window)]
+        if len(kk) < 8:
+            continue
+        sc = np.array([labbeat.ddc_interp(sal, kk + o).mean() for o in offs])
+        j = int(np.argmax(sc))
+        out.append((float(a), float(offs[j]), float(sc[j] / (np.median(sc) or 1e-6))))
+    return out
+
+
+def offbeat_margin(fr, timing):
+    """Does a charter's grid sit on these beats or half a beat away? DDC's Beginner/Easy scores on the chart's
+    beats against the half-beat-shifted grid: (half - on) / max, so > 0 means the off-beat fits better. On
+    official charts a margin of 0.3 or more picked the right side 98% of the time (labbeat.choose_phase)."""
+    sal, length = fr.get('sal'), fr['length']
+    if sal is None or not len(sal):
+        return 0.0
+    spb = 60.0 / timing.bpms[0][1]
+    beats = _times(timing, np.arange(int(max(0.0, timing.beat_at(0.0))), int(timing.beat_at(length)) + 1))
+    beats = beats[(beats >= 0) & (beats < length)]
+    if len(beats) < 8:
+        return 0.0
+    on, off = float(labbeat.ddc_at(sal, beats).mean()), float(labbeat.ddc_at(sal, beats + spb / 2).mean())
+    return round((off - on) / max(on, off, 1e-6), 3)
+
+
+def grid_check(fr, timing, note_times=()):
+    """Everything the editor and the assistant get to see about the grid against the music: {'lag_ms',
+    'confident', ..., 'offbeat': margin (> 0.3: the steps probably sit on the off-beat), 'breaks':
+    [[time, shift_s, shift_beats]], 'windows': [[start, shift, conf]]}."""
+    out = grid_lag(fr, timing, note_times)
+    win = window_shifts(fr, timing)
+    spb = 60.0 / timing.bpms[0][1]
+    out['windows'] = [[round(a, 1), round(s, 3), round(c, 2)] for a, s, c in win]
+    out['breaks'] = [[round(t, 1), round(s, 3), round(b, 2)] for t, s, b in labbeat.grid_breaks(win, spb)]
+    out['offbeat'] = offbeat_margin(fr, timing)
+    return out
+
+
+def audio_start(path):
+    """Seconds the file's audio timeline starts at (a container start time, 0 for a clean file)."""
+    return bgvideo.probe_start(path)
+
+
+def needs_start_fix(path):
+    """Does this song file seek early? Only files whose timeline starts late (audio pulled out of a video before
+    2026-09-24, or a dropped .ogg made that way). An mp3's 25 ms decoder delay is normal and seeks exactly."""
+    return bool(path) and os.path.isfile(path) and not path.lower().endswith('.mp3') and audio_start(path) >= 0.005
+
+
+def fix_audio_start(path, video=None):
+    """Make a song file's timeline start at 0 so pygame's play(start=t) lands on t. Measured with a sample-exact
+    capture: such a file seeked 42 ms early, and asking for a later start did not help, so the file itself is
+    rewritten: pulled out of its video again with AUDIO_FILTER (exact) when the project has one, else a lossless
+    remux (within 3 ms). Returns True when the file was rewritten."""
+    if not needs_start_fix(path):
+        return False
+    tmp = path + '.fixed' + os.path.splitext(path)[1]
+    if video and os.path.isfile(video) and path.lower().endswith('.ogg'):
+        ok = _ff(['-i', video, '-vn', '-sn', '-af', AUDIO_FILTER, '-c:a', 'libvorbis', '-q:a', '6', tmp])
+    else:
+        ok = _ff(['-i', path, '-c:a', 'copy', '-avoid_negative_ts', 'make_zero', '-start_at_zero', tmp])
+    if not ok or not os.path.isfile(tmp) or os.path.getsize(tmp) < 1000:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return False
+    os.replace(tmp, path)
+    bgvideo.forget_start(path)
+    return True
 
 
 def _peak(env, dt, t, win=0.025):
@@ -291,16 +599,9 @@ def _loudest_window(loud, secs):
     return round(float(np.argmax(sums[: len(sums) - n // 2]) * 0.01), 2)
 
 
-def _pitch_per_16th(notes, t0, spb, measures):
-    out = []
-    for m in range(measures):
-        row = []
-        for k in range(16):
-            i = int((t0 + (m * 4 + k / 4.0) * spb) / wavestrip.PITCH_STEP)
-            row.append(int(notes[i]) if 0 <= i < len(notes) else 0)
-        out.append(row)
-    return out
-
-
-def song_timing(bpm, offset):
-    return simfile.Timing(offset, [(0.0, bpm)])
+def _pitch_at(notes, times, measures):
+    idx = (np.asarray(times) / wavestrip.PITCH_STEP).astype(int)
+    ok = (idx >= 0) & (idx < len(notes))
+    out = np.zeros(len(idx), np.int32)
+    out[ok] = np.asarray(notes)[idx[ok]]
+    return out.reshape(measures, 16).tolist()

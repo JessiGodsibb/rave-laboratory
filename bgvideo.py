@@ -71,6 +71,35 @@ def probe_duration(path):
     return best
 
 
+_starts = {}
+
+
+def probe_start(path):
+    """Seconds the file's audio timeline starts at ('start:' in ffmpeg's header; 0 for a clean file). Audio pulled
+    out of a video can start late (an mp4 edit list), and pygame's music.play(start=t) then seeks that much early.
+    Read once per file and remembered."""
+    key = os.path.abspath(path).lower()
+    if key in _starts:
+        return _starts[key]
+    exe = ffmpeg_path()
+    start = 0.0
+    if exe:
+        try:
+            err = subprocess.run([exe, '-hide_banner', '-nostdin', '-i', path], capture_output=True, creationflags=LOW_PRIORITY,
+                                 timeout=30).stderr.decode('utf-8', 'replace')
+            m = re.search(r'Duration: [\d:.]+, start: (-?[\d.]+)', err)
+            if m:
+                start = max(0.0, float(m.group(1)))
+        except (OSError, subprocess.SubprocessError, ValueError):
+            start = 0.0
+    _starts[key] = start
+    return start
+
+
+def forget_start(path):
+    _starts.pop(os.path.abspath(path).lower(), None)
+
+
 def bg_changes(song_folder, simfile_path, timing):
     """[(song_time, 'video'|'image', path, loop)] from #BGCHANGES, in time order."""
     if not simfile_path or not simfile_path.lower().endswith(('.sm', '.ssc')):
