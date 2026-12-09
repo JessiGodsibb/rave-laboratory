@@ -241,6 +241,9 @@ class StubProject:
         self.bpm = song['meta']['bpm']
         self.gen_count = 0
 
+    def ensure_grid(self, *args, **kwargs):
+        return True                     # the cached analysis was read on the official timing
+
 
 def rows_of_lchart(chart):
     rows = {}

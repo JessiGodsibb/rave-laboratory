@@ -172,9 +172,17 @@ come along. OutFox's files are only read, never written. Press I on Who's playin
 
 Both are off unless you turn them on under F1 > Coach and F1 > Lab. Providers:
 
-- **Claude Code**: uses your Claude subscription. Install Claude Code, run `claude` once and sign in.
+- **Claude Code**: uses your Claude subscription. Install Claude Code, run `claude` once and sign in. If it gets
+  signed out, the Lab answers with Ollama (or the built-in generator) instead and shows a **Sign in to Claude Code**
+  button, which opens Claude Code in a new window: type `/login` there, sign in, close it, and ask again.
 - **Claude API**: set the `ANTHROPIC_API_KEY` environment variable and `pip install anthropic`.
-- **Ollama**: run Ollama locally; the first installed chat model is used.
+- **Ollama**: run Ollama locally; the first installed chat model is used. Small local models (qwen3:8b) get a
+  short prompt with only plain-word changes ("more holds", "avoid crossovers"), and the Lab reads your own message
+  too: what you ask for there wins over the model's own extras, whole-chart feedback is applied to the whole chart,
+  and the levels you name are the levels you get.
+
+Whichever assistant answers, the chart stays at its level: a Basic 5 keeps a level 5 step rate, off-beats and jumps,
+and the chat log says when something was held back and when a chart's step rate plays like another level.
 
 The coach: on the results screen press Up (or C) for three tips based on your run's numbers.
 
@@ -192,7 +200,18 @@ The Generate button (and the assistant's "generate") works without any AI provid
   DDR... or Dance Dance Revolution..., about 20 seconds in the background) and picks arrows the way those charts
   move at each level. The counts stay in `data/lab-patterns.npz`. Without official charts it uses every pad chart
   you have; without any it falls back to built-in weights.
-- **Density, jumps, freezes, jacks, repeats** follow the medians of official charts at each level.
+- **Density, jumps, freezes, jacks, repeats** follow the medians of official charts at each level. Off-beats
+  (blue arrows), 16ths, jumps, freezes and jacks are shares of the steps that the generator holds to, so "more blue
+  notes" or "fewer jacks" gets exactly that.
+- **Variety**: when the music repeats, the rhythm comes back but the arrows mostly don't (official charts rarely
+  repeat a whole measure of arrows; `motif_repeat` sets how often they do), and the arrows avoid long
+  back-and-forth on two panels, overused panels and patterns used a moment ago (`variety` 0-1). The side panel
+  shows how often the open chart's measures repeat each other's arrows and its jacks, next to official charts.
+- **Building difficulties from each other**: ask the assistant to build a harder chart on an easier one (it keeps
+  every step and adds more) or an easier one from a harder one (it keeps the steps that level would have), so
+  motifs carry across difficulties. It can also make a section move like measures you point at.
+- **Learning from you**: F (fill in my style) and the assistant's fill_from copy what you recorded to where that
+  music comes back and make new measures with your rhythm style and arrow habits.
 - **The chat assistant** gets the same level targets with every message (steps per measure at your song's tempo,
   jumps, freezes, jacks) plus three 4-measure excerpts from official charts in your library at that level and a
   similar tempo, as style references. They go to whichever AI provider you use, along with the rest of the chart.

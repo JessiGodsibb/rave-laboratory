@@ -131,11 +131,12 @@ def _ask_claude(model, summary):
     kwargs = dict(model=model, max_tokens=16000, system=SYSTEM,
                   messages=[{'role': 'user', 'content': 'Here is my run. What should I work on?\n\n' + json.dumps(summary, indent=1)}])
     try:
-        if model == 'claude-opus-5':
-            # thinking is on by default for Opus 5; medium effort is plenty for three tips.
-            # Server-side fallbacks re-run on another model if the request is ever declined.
+        if model in ('claude-opus-5-5', 'claude-sonnet-5-5', 'claude-fable-5-2', 'claude-opus-5'):
+            # thinking is always on for these; effort sets how long they think (Opus 5.5 defaults to medium,
+            # Fable 5.2 starts at high). Server-side fallbacks re-run a declined request on another model.
+            effort = 'medium' if model == 'claude-fable-5-2' else 'medium'
             resp = client.beta.messages.create(betas=['server-side-fallback-2026-07-01'], fallbacks='default',
-                                               output_config={'effort': 'medium'}, **kwargs)
+                                               output_config={'effort': effort}, **kwargs)
         elif model == 'claude-sonnet-5':
             resp = client.messages.create(thinking={'type': 'adaptive'}, output_config={'effort': 'medium'}, **kwargs)
         else:
@@ -198,7 +199,7 @@ def _ask_ollama(cfg, summary):
 class CoachRequest:
     """Runs one request in a background thread; poll .done / .text / .error from the game loop."""
 
-    def __init__(self, provider, claude_model, summary, on_done=None, claude_code_model='claude-sonnet-5'):
+    def __init__(self, provider, claude_model, summary, on_done=None, claude_code_model='claude-opus-5-5'):
         self.provider, self.model, self.cc_model = provider, claude_model, claude_code_model
         self.summary = summary
         self.text = self.error = None

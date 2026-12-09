@@ -42,8 +42,27 @@ Actions (leave the list empty when just talking):
 """ + labchart.ACTION_HELP + """
 
 How to work:
-- For a new chart or a big change ("easier", "more jumps", "fewer freezes") use generate with style values; it follows \
-the music's rhythm and repeats patterns when the music repeats. Use a new seed for "try again".
+- For a new chart or a big change use generate; it follows the music's rhythm and reuses rhythms when the music \
+repeats. Say what should change with adjust words, which the generator sizes for the chart's level: "more holds" = \
+{"holds":"more"}, "blue notes" = {"blue_notes":"more"}, "fewer jacks" = {"jacks":"fewer"}, "too many footswitches" \
+= {"crossovers":"avoid"}, "switches / crossovers" = {"crossovers":"allow"}, "easier" / "too hard" = {"steps": \
+"fewer"}. Keep the level the player asked for (meter); "more varied" never means more steps or a harder chart. \
+Use a new seed for "try again".
+- Which part of the music the steps follow: official charts put 8th-note off-beats on the vocals and melody and \
+16ths on the snare; the generator has learned that. When the player wants a section to follow something \
+("step to the lyrics in the verse", "follow the violin in the bridge", "the chorus should hit the drums"), use \
+generate with {"follow": "vocals" | "instruments" | "melody" | "drums"} and from_measure/to_measure for that section.
+- VARIETY compares the open chart's arrows with official charts at its level and names what is off. "Boring", \
+"no step variance", "just back and forth", "stomping": regenerate with {"variety":"more"} (plus {"jacks":"fewer"} if \
+VARIETY says there are too many). "Too varied", "too random", "there should be patterns": {"variety":"less"}, which \
+brings motifs back when the music repeats. Never fix variety by raising repeat.
+- Building difficulties from each other ("motifs in Basic should build", "apply this chart's motifs to the other \
+levels", "don't generate fresh"): generate each other difficulty with "base" set to the chart the player likes. A \
+harder chart keeps all its steps and adds more; an easier one keeps the steps that level would have. Build upward \
+in order (Basic from Beginner, Difficult from Basic...) when the player wants every level to grow from the same motifs.
+- Learning from the player: when they record or write a pattern and want the rest like it, use fill_from on those \
+measures (it copies them where the music comes back and makes new measures with the same rhythm style and arrow \
+habits). To make a section move like other measures without copying them, generate with like_measures.
 - For precise changes to a few measures use write (or copy/transform). Only write measures that exist in the song.
 - Levels (official DDR medians): 1-3 beginner (0.7-1.1 steps per second, on the beat), 4-6 easy (1.3-1.9, on the \
 beat), 7-9 medium (2.2-2.8, some 8th notes), 10-12 (3.1-3.9, a third 8ths), 13+ hard (4.4+, 16ths).
@@ -89,6 +108,339 @@ while the rest of the chart moves with the grid.
 - Mention measure numbers in "say" so the player can find your change."""
 
 
+# ---------------------------------------------------------------------------- small local models
+
+# Ollama models (qwen3:8b here) copied the example numbers from the full prompt into every chart and answered whole-
+# chart feedback with a one-measure edit. They get this shorter prompt: only words, no numbers to copy.
+LOCAL_SYSTEM = """You help a player edit a DDR step chart (4 panels: L D U R) in Rave Laboratory's Lab mode.
+Reply with ONE JSON object and nothing else: {"say": "1-2 short sentences", "actions": [ ... ]}
+
+Difficulties: Beginner, Easy (shown as BASIC), Medium (DIFFICULT), Hard (EXPERT), Challenge.
+meter = the level number. Use exactly the level the player says: "difficult 9" = {"difficulty":"Medium","meter":9}.
+
+Actions:
+{"do":"generate","difficulty":"Easy","meter":5}
+   makes or remakes a whole chart from the song. Optional:
+   "adjust": what the player wants changed, in words. Keys: steps, holds, jumps, jacks, blue_notes, sixteenths:
+             "more" | "fewer" | "none"; variety: "more" | "less"; crossovers: "allow" | "avoid";
+             follow: "vocals" | "instruments" | "melody" | "drums" (which part of the music the steps follow).
+   "base": "Easy"   build this chart on another difficulty's chart so its motifs carry over
+   "from_measure": 20, "to_measure": 36   remake only those measures
+{"do":"write","measure":12,"notes":"1 L | 2 D | 3 UR | 4 R~2"}   replace one measure (beat, then panels; ~2 = hold 2 beats)
+{"do":"clear","from_measure":1,"to_measure":8}
+{"do":"chart","difficulty":"Medium","meter":9}   switch to (or create) a difficulty
+{"do":"repeat","from_measure":5,"to_measure":8}   copy a passage to every place the music repeats it
+{"do":"fill_from","from_measure":5,"to_measure":8}   keep the player's measures and fill the rest like them
+{"do":"shift_beats","beats":0.5}   only when the player says the arrows are half a beat or a beat off
+
+How to answer:
+- Feedback about the whole chart ("more holds", "too many footswitches", "too hard", "boring", "too random",
+  "more varied") = generate the open chart again with adjust. Do not answer it with a single write.
+- "more holds" = {"holds":"more"}. "too many footswitches" or "too many crossovers" = {"crossovers":"avoid"}.
+  "boring", "more varied", "back and forth" = {"variety":"more"}. "too varied", "needs patterns" = {"variety":"less"}.
+  "too hard", "unplayable", "too many steps" = {"steps":"fewer"}. "blue notes" = {"blue_notes":"more"}.
+  "follow the singing / lyrics" = {"follow":"vocals"}; "the violin / guitar / synth" = {"follow":"instruments"};
+  both = {"follow":"melody"}; "the drums / snare" = {"follow":"drums"}. For one section add from_measure/to_measure.
+- "More varied" never means more steps or a higher level. Keep the level unless the player asks to change it.
+- Use write only for a change the player points at in one or two measures.
+"""
+
+_LONG_SECTIONS = ('SONG MAP', 'CUES', 'PATTERNS', 'REFERENCE', 'TARGET')
+
+
+def compact_context(text, notes_chars=1500):
+    """The context block without its long parts (song map, cues, patterns, references) and with only the chart
+    measures around the editor's cursor or selection, for small local models."""
+    import re as _re
+    m = _re.search(r'measures (\d+)-(\d+) selected', text)
+    c = _re.search(r'cursor at measure (\d+)', text)
+    if m:
+        lo, hi = int(m.group(1)) - 4, int(m.group(2)) + 4
+    else:
+        n = int(c.group(1)) if c else 1
+        lo, hi = n - 8, n + 8
+    body, sep, player = text.partition('\n\nPLAYER: ')
+    out, skip, in_notes, kept = [], False, False, 0
+    for line in body.split('\n'):
+        head = line.split(':', 1)[0] if line and not line.startswith(' ') else None
+        if line.startswith('NOTES:'):
+            in_notes, skip = True, False
+            out.append('NOTES (measures %d-%d around the cursor):' % (max(1, lo), hi))
+            continue
+        if in_notes:
+            mm = _re.match(r'm(\d+): ', line)
+            if mm and lo <= int(mm.group(1)) <= hi and kept + len(line) <= notes_chars:
+                out.append(line)
+                kept += len(line) + 1
+            continue
+        if head is not None:
+            skip = head.startswith(_LONG_SECTIONS)
+        if not skip:
+            out.append(line)
+    return '\n'.join(out) + (sep + player if sep else '')
+
+
+# ---------------------------------------------------------------------------- the player's own words
+
+# whole words only ("hardest", "difficult 16ths", "exactly" are not difficulties)
+_DIFF_WORDS = (('beginner', 'Beginner'), ('beg', 'Beginner'), ('bg', 'Beginner'), ('basic', 'Easy'), ('easy', 'Easy'),
+               ('light', 'Easy'), ('difficult', 'Medium'), ('diff', 'Medium'), ('medium', 'Medium'), ('standard', 'Medium'),
+               ('expert', 'Hard'), ('exper', 'Hard'), ('ex', 'Hard'), ('hard', 'Hard'), ('heavy', 'Hard'),
+               ('challenge', 'Challenge'), ('chal', 'Challenge'), ('oni', 'Challenge'))
+# a number that is a count or an ordinal, not a level
+_NOT_LEVEL = (r'(?!\s*(?:th|st|nd|rd|s\b|%|levels?|lvls?|measures?|bars?|beats?|notes?|arrows?|steps?|holds?|jumps?|'
+              r'freezes?|jacks?|times|more|less|lower|higher|up|down|seconds?|secs?)\b)')
+_NEG = r"(?:not|no|without|don'?t|do not|never|isn'?t|wasn'?t|stop|less)"
+_HOLD = r'(?:holds?|freezes?|hold notes|freeze arrows)'
+_SWITCH = r'(?:foot ?switch\w*|switch\w*|crossovers?|cross-?overs?)'
+_BLUE = r'(?:blue|8th|eighth|off-?beat)\w*'
+_INTENTS = [
+    # (adjust key, word, pattern); the first match per key wins and a match right after a negation does not count
+    # ("without making it harder"). Only things said about the chart as a whole: "double freeze on Y" is a spot
+    # edit, "some holds are too long" is about holds already there.
+    ('holds', 'fewer', r"\b(no more|no further|not any more|stop adding|don'?t add( any)?( more)?) %s" % _HOLD),
+    ('holds', 'none', r'\bno %s\b' % _HOLD),
+    ('holds', 'fewer', r'\b(fewer|less|too many|remove some) %s' % _HOLD),
+    ('holds', 'more', r'\b(more|add( some| a few| more)?|needs?( some| a few| more)?|could use( some| a few| more)?|'
+                      r'should (be|have)( some| a few| more)?|want( some| a few| more)?|not enough|hardly any) %s\b(?!\s+(are|is|feel|seem|look|were)\b)' % _HOLD),
+    ('crossovers', 'avoid', r"\b(no more|stop adding|don'?t add( any)?( more)?|too many|fewer|less|no|without|remove|"
+                            r'(lots of|a lot of|so many) [\w ]{0,12}?)\s*%s' % _SWITCH),
+    ('crossovers', 'allow', r"\b(add|some|more|with|don'?t fear|allow|want)( blue)? %s" % _SWITCH),
+    ('variety', 'less', r'\btoo (vari|varr|random|chaotic|scattered|all over|much variety)|\b(no|needs?|should be|more|some) '
+                        r'(recognizable )?patterns?\b|\bless vari|\bmore repetitive\b|\bmore repeating\b'),
+    ('variety', 'more', r'\bmore var(i|r)|\bvar(y|i|r)\w* (it |them |things |the \w+ )?up\b|\bboring\b|\brepetitive\b|'
+                        r'\bback and forth\b|\bforward and back\b|\bjust stomp|\bstomping\b|\b(no|more|lacks?|needs?) '
+                        r'(step )?variance\b|\bstep variance\b|\bsame (arrows?|patterns?|steps?)\b|\b(more|not enough|'
+                        r'needs?|lacks?|increase the) variety\b|\bnot varied enough\b'),
+    ('steps', 'fewer', r'\b(is|feels|plays|way|much|a lot|bit|far|too much) harder than\b|\b(near(ly)? )?unplayable\b|'
+                       r'\btoo (hard|dense|busy|difficult)\b|\btoo many steps\b|\bfewer steps\b|\beasier\b(?! than)'),
+    ('steps', 'more', r'\b(is|feels|plays|way|much|a lot|bit|far) easier than\b|\btoo (easy|sparse|light)\b|\bmore steps\b|'
+                      r'\bdenser\b|\bharder\b(?! than)'),
+    ('blue_notes', 'fewer', r"\b(no more|stop adding|don'?t add( any)?( more)?) %s" % _BLUE),
+    ('blue_notes', 'none', r'\bno %s' % _BLUE),
+    ('blue_notes', 'fewer', r'\b(fewer|less|too many) %s' % _BLUE),
+    ('blue_notes', 'more', r"\b(more|add( some| a few| more)?|could use( some| a few| more)?|want( some| a few| more)?|"
+                           r"don'?t fear|not enough) %s" % _BLUE),
+    ('jumps', 'fewer', r"\b(no more|stop adding|don'?t add( any)?( more)?) jumps?\b"),
+    ('jumps', 'none', r'\bno jumps?\b'),
+    ('jumps', 'fewer', r'\b(fewer|less|too many) jumps?\b'),
+    ('jumps', 'more', r'\b(more|add( some| a few| more)?|want( some| a few| more)?|not enough) jumps?\b'),
+    ('jacks', 'fewer', r"\b(no more|stop adding|don'?t add( any)?( more)?|fewer|less|too many|no) jacks?\b|\btoo much\b[^.!?]{0,30}\bjack"),
+    ('jacks', 'more', r'\b(more|add( some| a few| more)?|want( some| a few| more)?) jacks?\b'),
+]
+_LOCAL_SCOPE = (r'\b(measures? \d+|bars? \d+|m\d+|at the (end|start|beginning|top)|(near|towards?) the (end|start|beginning)|'
+                r'(first|last|final|second) (half|\d+ (measures?|bars?))|the (chorus|verse|intro|outro|bridge|drop|break|'
+                r'breakdown|ending|hook|solo|stream|pre-?chorus|section)|this (part|measure|section|bar|spot)|that '
+                r'(part|measure|section|bar|spot)|(chorus|verse|intro|outro|bridge|drop|breakdown|hook|solo)\b)')
+_REGEN = r'\b(re-?generate|generate|redo|remake|start over|from scratch|new chart|make (a|an|the) \w*\s*chart|create|clear)\b'
+_LEVEL_VERB = (r'\b(?:up it to|(?:spice|zest|bump|amp|turn) (?:it |this )?up to|make it|change it to|set it to|bump it to|'
+               r'amp it to|turn it into|target \w+ to|as an?)\s+(?:an?\s+)?(?:level\s+)?(\d{1,2})\b' + _NOT_LEVEL)
+_TOPIC = {'holds': r'\b(holds?|freezes?)\b', 'jumps': r'\bjumps?\b', 'jacks': r'\bjacks?\w*\b',
+          'blue_notes': r'\b(blue|8th|eighth|off-?beat)', 'sixteenths': r'\b(16th|sixteenth|yellow)',
+          'variety': r'\b(vari\w*|vary|varr\w*|boring|repetitive|random|patterns?|monoton\w*|stomp\w*)\b',
+          'crossovers': r'\b(foot ?switch\w*|switch\w*|crossovers?|cross-?overs?)\b',
+          'steps': r'\b((more|fewer|less|too many|too few) steps|step rate|dense|density|busy|sparse|unplayable|too (hard|easy)|harder|easier)\b',
+          'follow': r'\b(vocal\w*|sing\w*|voice|lyric\w*|words|drums?|kick|snare|percussion|violin|guitar|piano|synth\w*|strings|melody|instrument\w*|riff)\b'}
+_FOLLOW_CUE = r'\b(follow|following|on|to|match|matching|pay attention to|track|hit|with)( the)?( \w+)? '
+_FOLLOW_WORDS = [('vocals', r'(vocals?|singing|singer\w*|voice|lyrics?|lyrical \w+|words)\b'),
+                 ('instruments', r'(violin|guitar|piano|synth\w*|strings?|instruments?|riff|horns?)\b'),
+                 ('melody', r'(melody|tune)\b'), ('drums', r'(drums?|kick|snare|percussion|hi-?hats?)\b')]
+
+
+def _negated(t, start):
+    import re as _re
+    return bool(_re.search(r'\b%s\b(\s+\w+){0,2}\s*$' % _NEG, t[max(0, start - 30):start]))
+
+
+def intent(text):
+    """What the player's message itself asks for: {'adjust': {key: word}, 'levels': [(difficulty, level)],
+    'named': difficulties mentioned, 'meter': a new level for the open chart or None, 'local': True when it
+    points at a part of the chart, 'regen': True when it asks for a chart to be made}."""
+    import re as _re
+    t = ' '.join(str(text or '').lower().split())
+    adjust = {}
+    for key, word, pat in _INTENTS:
+        if key in adjust:
+            continue
+        for m in _re.finditer(pat, t):
+            starts_negative = m.group(0).startswith(('no ', 'not ', "don't", 'dont', 'stop', 'without'))
+            if starts_negative or not _negated(t, m.start()):
+                adjust[key] = word
+                break
+    words = '|'.join(w for w, _ in _DIFF_WORDS)
+    lookup = dict(_DIFF_WORDS)
+    levels, named = [], set()
+
+    def add(d, lv):
+        lv = int(lv)
+        if 1 <= lv <= 19 and d not in [x for x, _ in levels]:
+            levels.append((d, lv))
+    for m in _re.finditer(r'\b(%s)\s+from\s+\d{1,2}\s+to\s+(\d{1,2})\b' % words, t):          # "difficult from 9 to 7"
+        add(lookup[m.group(1)], m.group(2))
+    for m in _re.finditer(r'\b(%s)\b\s*(?:level\s*|lvl\s*|chart\s*|to\s+(?:an?\s+)?)?\(?(\d{1,2})\b\)?%s' % (words, _NOT_LEVEL), t):
+        add(lookup[m.group(1)], m.group(2))
+    for m in _re.finditer(r'\b(\d{1,2})\s*(%s)\b' % words, t):                               # "2bg", "9 difficult"
+        add(lookup[m.group(2)], m.group(1))
+    for m in _re.finditer(r'\blevel\s+(\d{1,2})\s+(%s)\b' % words, t):                       # "level 17 challenge"
+        add(lookup[m.group(2)], m.group(1))
+    for m in _re.finditer(r'\b(%s)\b' % words, t):
+        if m.group(1) not in ('hard', 'easy', 'light', 'heavy', 'ex', 'diff', 'standard'):    # also ordinary words
+            named.add(lookup[m.group(1)])
+    named.update(d for d, _ in levels)
+    hits = {name for name, pat in _FOLLOW_WORDS if _re.search(_FOLLOW_CUE + pat, t)}
+    if 'vocals' in hits and _re.search(r'\b(and|&|plus)\s+(the\s+)?(violin|guitar|piano|synth\w*|strings?|instruments?)', t):
+        hits.add('instruments')
+    if hits:
+        pitched = hits - {'drums'}
+        adjust['follow'] = ('melody' if {'vocals', 'instruments'} <= pitched or 'melody' in pitched
+                            else sorted(pitched)[0] if pitched else 'drums')
+    regen = bool(_re.search(_REGEN, t))
+    meter = None
+    m = _re.search(_LEVEL_VERB, t)
+    if m is None and regen and not levels:
+        m = _re.search(r'\blevel\s+(\d{1,2})\b' + _NOT_LEVEL, t)                               # "generate a new level 5 chart"
+    if m and 1 <= int(m.group(1)) <= 19:
+        meter = int(m.group(1))
+    return {'adjust': adjust, 'levels': levels, 'named': named, 'meter': meter,
+            'local': bool(_re.search(_LOCAL_SCOPE, t)), 'regen': regen}
+
+
+_STYLE_OF = {'holds': ('freezes',), 'jumps': ('jumps',), 'jacks': ('jacks',), 'blue_notes': ('offbeats',),
+             'sixteenths': ('sixteenths',), 'steps': ('density',), 'crossovers': ('crossovers',),
+             'variety': ('variety', 'motif_repeat', 'repeat'), 'follow': ('layer',)}
+
+
+def apply_intent(text, actions, open_chart, local=False):
+    """Make the actions agree with what the player wrote. With Claude (local=False) only gaps are filled: a level
+    the model left out, an adjust word for something the player asked and the model did not touch; the model's
+    own values stand. With a small local model (local=True) the player's words decide: the model's extras on
+    topics the player did not mention and chart switches nobody asked for are left out, levels are the ones named,
+    whole-chart feedback that got no generate becomes one, a new level for the open chart remakes it, and named
+    difficulties that got no generate are made. Returns (actions, notes for the log)."""
+    import re as _re
+    it = intent(text)
+    t = ' '.join(str(text or '').lower().split())
+    open_diff, open_meter = open_chart
+    acts = [dict(a) for a in (actions or []) if isinstance(a, dict)]
+    notes = []
+    levels = dict(it['levels'])
+    # "make it 6" is about the open chart unless the message names another difficulty for it
+    meter_open = it['meter'] if not any(d != open_diff for d, _ in it['levels']) else None
+
+    def norm(d):
+        try:
+            return labchart._norm_diff(d)
+        except ValueError:
+            return None
+
+    def do_of(a):
+        return str(a.get('do', '')).lower()
+
+    # models sometimes send the adjust words as an action of their own: fold them into the generate (or drop them)
+    loose = {}
+    for a in acts:
+        if do_of(a) == 'adjust':
+            loose.update({k: v for k, v in a.items() if k != 'do'})
+    if loose:
+        acts = [a for a in acts if do_of(a) != 'adjust']
+    for a in acts:
+        if do_of(a) == 'generate':
+            adj = a.get('adjust')
+            if not isinstance(adj, dict):
+                if adj:
+                    notes.append('could not read adjust %r' % (adj,))
+                adj = {}
+            a['adjust'] = dict(loose, **adj) if loose else adj
+            if not a['adjust']:
+                a.pop('adjust')
+    if local:
+        kept = []
+        for a in acts:
+            do = do_of(a)
+            if do == 'generate':
+                adj = a.get('adjust') or {}
+                a['adjust'] = {k: v for k, v in adj.items() if k in _TOPIC and _re.search(_TOPIC[k], t)}
+                if not a['adjust']:
+                    a.pop('adjust', None)
+                if a.pop('style', None):
+                    notes.append('left out the model\'s own style numbers')
+            if do == 'chart':
+                d = norm(a.get('difficulty'))
+                if d and d != open_diff and d not in it['named']:
+                    notes.append('did not switch to %s (not asked)' % simfile.DIFF_NAMES.get(d, d))
+                    continue
+                if d in levels:
+                    a['meter'] = levels[d]
+                elif d == open_diff and meter_open:
+                    a['meter'] = meter_open
+            if do == 'set_meter' and meter_open:
+                a['meter'] = meter_open
+            kept.append(a)
+        acts = kept
+
+    # levels the player named; a generate without a difficulty works on the chart the actions have switched to
+    running = open_diff
+    gens = []
+    for a in acts:
+        do = do_of(a)
+        if do == 'chart' and norm(a.get('difficulty')):
+            running = norm(a.get('difficulty'))
+        if do != 'generate':
+            continue
+        gens.append(a)
+        given = a.get('difficulty')
+        d = norm(given) if given else running
+        if d is None:
+            continue                       # an unknown difficulty: apply_actions says so
+        a['difficulty'] = d
+        if d == open_diff and meter_open:
+            want = meter_open              # "expert 12 is too hard, make it 11": the new level wins
+        else:
+            want = levels.get(d)
+        if want and a.get('meter') != want and (local or not a.get('meter')):
+            if a.get('meter'):
+                notes.append('%s level %d as you asked (not %s)' % (simfile.DIFF_NAMES.get(d, d), want, a.get('meter')))
+            a['meter'] = want
+        if a.get('base') and norm(a['base']) == d:
+            a.pop('base')
+        if it['adjust'] and (d == open_diff or len(gens) == 1):
+            adj = dict(a.get('adjust') or {})
+            style = dict(a.get('style') or {}) if isinstance(a.get('style'), dict) else {}
+            for key, word in it['adjust'].items():
+                if local or key not in adj:
+                    adj[key] = word
+                    for sk in _STYLE_OF.get(key, ()):
+                        style.pop(sk, None)
+            a['adjust'] = adj
+            if style:
+                a['style'] = style
+            else:
+                a.pop('style', None)
+    if it['adjust'] and gens:
+        notes.append(', '.join('%s %s' % kv for kv in it['adjust'].items()))
+    if local:
+        whole = it['adjust'] and not it['local']
+        touched = {norm(a.get('difficulty') or open_diff) for a in acts if do_of(a) in ('generate', 'fill_from')}
+        relevel = meter_open and meter_open != open_meter and not it['local']
+        if (whole or relevel) and open_diff not in touched:
+            # a new level means new steps, not just a new number on the same chart
+            acts = [a for a in acts if do_of(a) not in ('write', 'add', 'remove', 'set_meter')
+                    and not (do_of(a) == 'chart' and norm(a.get('difficulty')) == open_diff)]
+            act = {'do': 'generate', 'difficulty': open_diff, 'meter': meter_open or open_meter}
+            if it['adjust'] and not it['local']:
+                act['adjust'] = dict(it['adjust'])
+            acts.append(act)
+            notes.append('remade the whole chart%s%s' % (' at level %d' % meter_open if relevel else '',
+                                                        (': ' + ', '.join('%s %s' % kv for kv in act.get('adjust', {}).items()))
+                                                        if act.get('adjust') else ''))
+        if it['regen'] and not it['local']:
+            for d, lv in it['levels']:
+                if d not in touched and not any(norm(a.get('difficulty')) == d for a in acts if do_of(a) == 'generate'):
+                    acts.append({'do': 'generate', 'difficulty': d, 'meter': lv})
+                    notes.append('generated %s %d as you asked' % (simfile.DIFF_NAMES.get(d, d), lv))
+    return acts, notes
+
+
 def claude_available():
     if os.environ.get('ANTHROPIC_API_KEY') or os.environ.get('ANTHROPIC_AUTH_TOKEN') or os.environ.get('ANTHROPIC_PROFILE'):
         return True
@@ -100,7 +452,10 @@ PROVIDERS = ['auto', 'claude-code', 'claude', 'ollama', 'built-in']
 
 
 def provider_chain(setting):
-    """Providers to try in order."""
+    """Providers to try in order. Claude Code picked by hand still falls back to Ollama, then the built-in generator,
+    when it cannot answer (signed out, no network), saying why, instead of leaving the player with an error."""
+    if setting == 'claude-code':
+        return ['claude-code', 'ollama', 'built-in']
     if setting in PROVIDERS[1:]:
         return [setting]
     chain = []
@@ -130,6 +485,9 @@ def context_block(project, diff, cursor_measure, selection, runs_dirs=(), player
         'CHARTS: ' + charts]
     if chart is not None:
         lines.append('OPEN CHART: %s level %d, stats %s' % (diff, chart.meter, json.dumps(chart.stats(project.bpm))))
+        words = labchart.variety_words(chart.notes, chart.meter)
+        if words:
+            lines.append('VARIETY (open chart vs official charts at level %d): %s' % (chart.meter, words))
     else:
         lines.append('OPEN CHART: %s (empty, not created yet)' % diff)
     where = 'EDITOR: cursor at measure %d' % cursor_measure
@@ -386,10 +744,12 @@ def reference_lines(project, meter, n=3):
     ex = labpatterns.examples(meter, project.bpm, n, project.title)
     if not ex:
         return []
-    out = ['REFERENCE (official charts from the player\'s library that play like level %d, near %.0f BPM; style only, '
-           'do not copy):' % (meter, project.bpm)]
+    out = ['REFERENCE (charts from the player\'s library that play like level %d, near %.0f BPM: official ones and the '
+           'household\'s favourites; style only, do not copy):' % (meter, project.bpm)]
     for e in ex:
-        out.append('  "%s" %s, %.0f BPM:' % (e['title'], simfile.DIFF_NAMES.get(e['diff'], e['diff']), e['bpm']))
+        fav = e.get('fav')
+        out.append('  "%s" %s, %.0f BPM%s:' % (e['title'], simfile.DIFF_NAMES.get(e['diff'], e['diff']), e['bpm'],
+                                              ' (a favourite here: played %d times by %d players)' % tuple(fav) if fav else ''))
         out += ['    bar %d: %s' % (i + 1, m) for i, m in enumerate(e['measures'])]
     return out
 
@@ -419,10 +779,12 @@ def _ask_claude(model, system, messages):
     client = anthropic.Anthropic(timeout=240.0)
     kwargs = dict(model=model, max_tokens=16000, system=system, messages=messages)
     try:
-        if model == 'claude-opus-5':
-            # thinking is on by default; medium effort keeps replies quick. Fallbacks re-run a declined request.
+        if model in ('claude-opus-5-5', 'claude-sonnet-5-5', 'claude-fable-5-2', 'claude-opus-5'):
+            # thinking is always on for these; effort sets how long they think (Opus 5.5 defaults to medium,
+            # Fable 5.2 starts at high). Server-side fallbacks re-run a declined request on another model.
+            effort = 'high' if model == 'claude-fable-5-2' else 'medium'
             resp = client.beta.messages.create(betas=['server-side-fallback-2026-07-01'], fallbacks='default',
-                                               output_config={'effort': 'medium'}, **kwargs)
+                                               output_config={'effort': effort}, **kwargs)
         elif model == 'claude-sonnet-5':
             resp = client.messages.create(thinking={'type': 'adaptive'}, output_config={'effort': 'medium'}, **kwargs)
         else:
@@ -476,10 +838,15 @@ def _ask_ollama(system, messages):
 class ChatRequest:
     """One turn in a background thread. The editor polls .done, then reads .say / .actions / .error."""
 
-    def __init__(self, setting, claude_model, history, context, user_text, claude_code_model='claude-sonnet-5'):
+    def __init__(self, setting, claude_model, history, context, user_text, claude_code_model='claude-opus-5-5',
+                 open_chart=None, intent_text=None):
         self.setting, self.claude_model, self.claude_code_model = setting, claude_model, claude_code_model
         self.history, self.context, self.user_text = history, context, user_text
+        self.intent_text = intent_text or user_text       # an automatic follow-up still answers the player's request
+        self.open_chart = open_chart or ('Easy', 5)       # (difficulty, level) open in the editor
         self.say, self.actions, self.error = '', [], None
+        self.notes = []                                   # what the player's own words changed (shown in the log)
+        self.signed_out = False
         self.label = ''
         self.done = False
         self.started = time.perf_counter()
@@ -521,13 +888,19 @@ class ChatRequest:
                     if err == 'auth':
                         err = 'Claude API: no valid API key (set ANTHROPIC_API_KEY and restart the game).'
                 elif provider == 'ollama':
-                    text, err, model = _ask_ollama(SYSTEM, msgs)
+                    # a small local model gets a short prompt and the context without the long parts
+                    local = [dict(m) for m in msgs]
+                    local[-1]['content'] = compact_context(local[-1]['content'])
+                    text, err, model = _ask_ollama(LOCAL_SYSTEM, local)
                     self.label = 'Ollama (%s)' % (model or '?')
                 else:
                     self.label = 'built-in generator'
-                    self.say, self.actions = builtin_reply(self.user_text)
+                    self.say, self.actions = builtin_reply(self.intent_text)
+                    self.actions, self.notes = apply_intent(self.intent_text, self.actions, self.open_chart, local=True)
                     break
                 if err:
+                    if err.startswith(claudecode.LOGIN_HELP):
+                        self.signed_out = True
                     if last:
                         self.error = err
                     else:
@@ -536,6 +909,9 @@ class ChatRequest:
                 self.say, self.actions = parse_reply(text)
                 if not self.say and not self.actions:
                     self.error = 'The model reply could not be read.'
+                else:
+                    self.actions, self.notes = apply_intent(self.intent_text, self.actions, self.open_chart,
+                                                            local=provider == 'ollama')
                 break
             if skipped and not self.error:
                 self.say = '(%s)\n%s' % (' '.join(skipped), self.say)
@@ -545,34 +921,19 @@ class ChatRequest:
 
 
 def builtin_reply(text):
-    """No AI available: understand a few plain requests so the buttons still work."""
-    t = text.lower()
-    diff = next((d for key, d in (('beginner', 'Beginner'), ('basic', 'Easy'), ('easy', 'Easy'), ('medium', 'Medium'),
-                                  ('difficult', 'Medium'), ('hard', 'Hard'), ('expert', 'Hard'), ('challenge', 'Challenge'))
-                 if re.search(r'\b%s\b' % key, t)), None)
-    m = re.search(r'\b(?:level|lv|meter)\s*(\d{1,2})\b', t)
-    act = {'do': 'generate'}
-    if diff:
-        act['difficulty'] = diff
-    if m:
-        act['meter'] = int(m.group(1))
-    style = {}
-    if 'easier' in t:
-        style['density'] = 0.75
-    if 'harder' in t or 'more steps' in t:
-        style['density'] = 1.3
-    if 'more jump' in t:
-        style['jumps'] = 0.15
-    if 'no jump' in t or 'fewer jump' in t:
-        style['jumps'] = 0.0
-    if 'more freeze' in t:
-        style['freezes'] = 0.15
-    if 'no freeze' in t or 'fewer freeze' in t:
-        style['freezes'] = 0.0
-    if style:
-        act['style'] = style
-    if any(w in t for w in ('generate', 'make', 'chart', 'again', 'easier', 'harder', 'jump', 'freeze', 'start')):
+    """No AI available: whole-chart requests go to the built-in generator (apply_intent reads the player's words for
+    the level and the changes); anything pointing at a part of the chart is left to the mouse, never answered by
+    remaking the whole chart."""
+    it = intent(text)
+    t = str(text or '').lower()
+    if it['local']:
+        return ('No AI model is available right now, and the built-in generator only makes whole charts: change '
+                'those measures with the mouse, or sign in to Claude Code / start Ollama for spot changes.'), []
+    if it['levels']:
+        return ('No AI model is available, so I used the built-in generator.'), \
+            [{'do': 'generate', 'difficulty': d, 'meter': lv} for d, lv in it['levels']]
+    if it['regen'] or it['adjust'] or it['meter'] or re.search(r'\b(again|easier|harder|start|make a chart)\b', t):
         return ('No AI model is available, so I used the built-in generator. Install and sign in to Claude Code '
-                '(uses your Claude plan) or start Ollama to chat about changes.'), [act]
+                '(uses your Claude plan) or start Ollama to chat about changes.'), [{'do': 'generate'}]
     return ('No AI model is available right now (sign in to Claude Code, or start Ollama). '
             'Try "generate easy level 4", "easier", "more freezes" or edit with the mouse.'), []

@@ -12,11 +12,13 @@ import json
 import os
 import random
 import re
+import time
 import zlib
 
 import numpy as np
 
 import labaudio
+import labpatterns
 import paths
 import simfile
 
@@ -103,6 +105,10 @@ class LChart:
 
 # ---------------------------------------------------------------------------- project
 
+HISTORY_DIR = os.path.join(paths.DATA, 'lab-history')
+HISTORY_KEEP = 60                # versions kept per song (pinned ones on top of that)
+HISTORY_EDIT_GAP = 600.0         # plain editing makes a version at most every 10 minutes
+
 class Project:
     """A song folder in Songs/Rave Lab/ plus lab.json (analysis and chat history)."""
 
@@ -115,7 +121,9 @@ class Project:
         self.sample_start, self.sample_length = 30.0, 15.0
         self.analysis = None
         self.sync = None             # last grid check (labaudio.grid_check): the chart against the music
+        self.locked = []             # difficulties the assistant must leave as they are ("Keep" in the editor)
         self._timing = None
+        self._saved = None           # the charts and timing as they are on disk (state()), for the version history
         self.lyrics = None           # {'source', 'shift', 'lines': [[seconds, text]]} (lablyrics.find)
         self.recorded = []           # [[first, last measure]] the player stepped in free mode
         self.charts = []
@@ -176,7 +184,25 @@ class Project:
         keep = {k: v for k, v in (self.analysis or {}).items() if k in ('grid_info',)}
         self.analysis = labaudio.regrid(fr, self.timing(), status)
         self.analysis.update(keep)
+        self.analysis['sung'] = self.sung_measures()
         return True
+
+    def sung_measures(self):
+        """1 for each measure where a timed lyric line is being sung (its start to the next line, at most 8 s), else 0:
+        where "follow the vocals" applies. Empty without timed lyrics."""
+        lines = sorted(t for t, _ in ((self.lyrics or {}).get('lines') or []))
+        an = self.analysis or {}
+        n = int(an.get('measures') or 0)
+        if not lines or not n:
+            return []
+        out = [0] * n
+        for i, t in enumerate(lines):
+            end = min(lines[i + 1] if i + 1 < len(lines) else t + 8.0, t + 8.0)
+            a = int(self.tick_of_time(t) // MEASURE)
+            b = int(self.tick_of_time(end) // MEASURE)
+            for m in range(max(0, a), min(n, b + 1)):
+                out[m] = 1
+        return out
 
     def check_grid(self, chart=None):
         """The chart against the music (labaudio.grid_check): lag in ms, confidence, and where the beat grid
@@ -206,13 +232,14 @@ class Project:
             self.shifts = sorted([[float(b), round(float(v), 3)] for b, v in shifts if abs(v) >= 0.0005])
         new = self.timing()
         moved = 0
-        if keep != 'grid':
+        if keep != 'grid' or self.locked:
             recorded = [tuple(r) for r in (self.recorded or [])]
             for c in self.charts:
                 dead = []
+                kept = c.diff in (self.locked or [])
                 for n in c.notes:
                     m = n.tick // MEASURE + 1
-                    if keep == 'music' or any(a <= m <= b for a, b in recorded):
+                    if keep == 'music' or kept or any(a <= m <= b for a, b in recorded):
                         t0 = old.time_at(n.tick / float(TICKS))
                         tick = int(round(new.beat_at(t0) * TICKS / 12.0)) * 12
                         if tick < 0:
@@ -251,7 +278,7 @@ class Project:
         except (FileNotFoundError, ValueError):
             d = {}
         for k in ('title', 'artist', 'music', 'video', 'background', 'bpm', 'offset', 'shifts', 'sample_start', 'sample_length',
-                  'analysis', 'lyrics', 'recorded', 'chat', 'gen_count', 'sync'):
+                  'analysis', 'lyrics', 'recorded', 'chat', 'gen_count', 'sync', 'locked'):
             if k in d:
                 setattr(p, k, d[k])
         if os.path.isfile(p.ssc_path):
@@ -268,13 +295,101 @@ class Project:
                         length = int(round((n.end_beat - n.beat) * TICKS)) if n.kind in ('hold', 'roll') else 0
                         notes.append(LNote(int(round(n.beat * TICKS)), n.col, n.kind, length))
                     p.charts.append(LChart(c.diff, c.meter, c.desc, notes))
+        p.locked = [d for d in (p.locked or []) if d in DIFFS]
+        p._saved = p.state()
         return p
 
-    def save(self):
+    # ---------------------------------------------------------- version history (data/lab-history/<song>/)
+
+    def state(self):
+        """The charts and the timing: what a version keeps and what Restore puts back."""
+        return {'bpm': self.bpm, 'offset': self.offset, 'shifts': [list(x) for x in self.shifts],
+                'charts': [{'diff': c.diff, 'meter': c.meter, 'desc': c.desc,
+                            'notes': sorted([list(n.astuple()) for n in c.notes])} for c in self.charts],
+                'locked': sorted(self.locked)}
+
+    def history_dir(self):
+        name = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', '', os.path.basename(self.folder)).strip(' .') or 'song'
+        return os.path.join(HISTORY_DIR, name[:80])
+
+    def versions(self):
+        """[{'path', 'time', 'reason', 'summary', 'pinned'}], newest first."""
+        out = []
+        folder = self.history_dir()
+        for name in sorted(os.listdir(folder), reverse=True) if os.path.isdir(folder) else []:
+            if not name.endswith('.json'):
+                continue
+            try:
+                with open(os.path.join(folder, name), encoding='utf-8') as f:
+                    d = json.load(f)
+            except (OSError, ValueError):
+                continue
+            out.append({'path': os.path.join(folder, name), 'time': d.get('time', ''), 'reason': d.get('reason', ''),
+                        'summary': state_summary(d.get('state') or {}), 'pinned': bool(d.get('pinned'))})
+        return out
+
+    def snapshot(self, reason, state=None, pinned=False, when=None):
+        """Keep a version (by default the one on disk, before a save replaces it). Returns its path or None."""
+        state = state if state is not None else self._saved
+        if not state or not state.get('charts'):
+            return None
+        folder = self.history_dir()
+        os.makedirs(folder, exist_ok=True)
+        vs = self.versions()
+        if vs:
+            try:
+                with open(vs[0]['path'], encoding='utf-8') as f:
+                    d = json.load(f)
+                if d.get('state') == state:              # the newest version is this one already
+                    if pinned and not d.get('pinned'):
+                        d['pinned'] = True               # asked to keep it for good: pin that one
+                        _write(vs[0]['path'], json.dumps(d, ensure_ascii=False))
+                    return vs[0]['path'] if pinned else None
+            except (OSError, ValueError):
+                pass
+        stamp = when or time.strftime('%Y-%m-%d %H:%M:%S')
+        path = os.path.join(folder, '%s-%04d.json' % (re.sub(r'[^0-9]', '', stamp)[:14], len(vs) % 10000))
+        _write(path, json.dumps({'time': stamp, 'reason': str(reason)[:200], 'pinned': pinned, 'state': state},
+                                ensure_ascii=False))
+        unpinned = [v for v in self.versions() if not v['pinned']]
+        for v in unpinned[HISTORY_KEEP:]:
+            try:
+                os.remove(v['path'])
+            except OSError:
+                pass
+        return path
+
+    def load_version(self, path):
+        with open(path, encoding='utf-8') as f:
+            return json.load(f)['state']
+
+    def restore(self, path):
+        """Put a version back (the current one is kept as a version first). The caller saves."""
+        state = self.load_version(path)
+        self.snapshot('before restoring the version from %s' % os.path.basename(path)[:15], self.state())
+        self.bpm, self.offset = float(state['bpm']), float(state['offset'])
+        self.shifts = [list(x) for x in state.get('shifts') or []]
+        self.charts = [LChart(c['diff'], c['meter'], c.get('desc', ''), [LNote(*n) for n in c['notes']]) for c in state['charts']]
+        self.locked = list(state.get('locked') or [])
+        self._timing = None
+        return state
+
+    def save(self, reason='edit'):
+        """Write chart.ssc and lab.json. When the charts or the timing changed, the version on disk goes into the
+        history first: always for the assistant, timing changes, restores and imports; at most every 10 minutes
+        for plain editing. Whoever changes a song, the earlier version can be put back."""
+        now = self.state()
+        if self._saved is not None and now != self._saved:
+            vs = self.versions()
+            last = vs[0]['time'] if vs else ''
+            gap = time.time() - time.mktime(time.strptime(last, '%Y-%m-%d %H:%M:%S')) if last else 1e9
+            if reason != 'edit' or gap >= HISTORY_EDIT_GAP:
+                self.snapshot('before: %s' % reason)
         os.makedirs(self.folder, exist_ok=True)
         _write(self.ssc_path, self.ssc_text())
+        self._saved = now
         d = {k: getattr(self, k) for k in ('title', 'artist', 'music', 'video', 'background', 'bpm', 'offset', 'shifts',
-                                           'sample_start', 'sample_length', 'lyrics', 'recorded', 'gen_count', 'sync')}
+                                           'sample_start', 'sample_length', 'lyrics', 'recorded', 'gen_count', 'sync', 'locked')}
         d['analysis'] = {k: v for k, v in (self.analysis or {}).items() if not k.startswith('_')} if self.analysis else None
         d['chat'] = self.chat[-200:]
         _write(self.lab_path, json.dumps(d, ensure_ascii=False, indent=1))
@@ -300,6 +415,19 @@ class Project:
                     '#DESCRIPTION:%s;' % esc(c.desc), '#DIFFICULTY:%s;' % c.diff, '#METER:%d;' % c.meter,
                     '#CREDIT:Rave Laboratory Lab;', '#NOTES:', notes_text(c) + ';']
         return '\n'.join(out) + '\n'
+
+
+def state_summary(state):
+    """'BASIC 4 (138 steps), DIFFICULT 9 (260), offset 1.873' for a version."""
+    parts = []
+    for c in state.get('charts') or []:
+        rows = len({n[0] for n in c.get('notes') or [] if n[2] != 'mine'})
+        parts.append('%s %s (%d)' % (simfile.DIFF_NAMES.get(c.get('diff'), c.get('diff')), c.get('meter'), rows))
+    if 'offset' in state:
+        parts.append('offset %.3f' % float(state['offset']))
+    if state.get('locked'):
+        parts.append('kept: %s' % ', '.join(simfile.DIFF_NAMES.get(d, d) for d in state['locked']))
+    return ', '.join(parts)
 
 
 def _write(path, text):
@@ -456,35 +584,288 @@ _JACKS = [.32, .28, .27, .25, .16, .1, .09, .07, .06, .05, .05, .05, .05, .05, .
 _EIGHTHS = [0, 0, 0, 0, 0, 0, .04, .16, .28, .33, .35, .37, .38, .36, .35, .34, .32, .31, .32]      # share of steps
 _SIXTEENTHS = [0, 0, 0, 0, 0, 0, 0, 0, 0, .01, .02, .06, .09, .14, .21, .23, .27, .31, .33]
 _REPEAT = [.85, .85, .85, .75, .7, .65, .65, .45, .35, .3, .25, .25, .2, .15, .15, .12, .12, .12, .12]
+# When a measure reuses an earlier one's rhythm, the chance it reuses its arrows too. Official charts reuse rhythms
+# all the time but rarely a whole measure of arrows (measures repeating another's arrows: 11-22% at levels 2-7,
+# 9% at 8-9, 4% at 10-12, none above); copying both made the Lab's charts repeat one phrase all song long.
+_MOTIF = [.3, .3, .3, .25, .25, .2, .2, .2, .2, .15, .12, .1, .08, .05, .05, .03, .03, .03, .03]
+
+# Variety of official DDR charts (A20 and World, steady tempo, 120 charts per band): the medians the editor and the
+# assistant compare a chart with. Keys as in chart_variety(); bands as in labpatterns.BANDS.
+OFFICIAL_VARIETY = [
+    # levels, jack%, UD swap%, LR swap%, two-panel stretches%, arrow repeats%, distinct 4-step patterns per 100
+    ((1, 3), 31, 12, 16, 1, 11, 75),
+    ((4, 5), 26, 13, 14, 1, 22, 69),
+    ((6, 7), 14, 16, 16, 0, 16, 64),
+    ((8, 9), 8, 17, 18, 0, 9, 55),
+    ((10, 12), 6, 19, 18, 0, 4, 42),
+    ((13, 15), 6, 20, 17, 0, 0, 35),
+    ((16, 19), 4, 19, 17, 0, 0, 25),
+]
+
+
+def level_lean(meter):
+    """official value -> the value the generator uses: official medians leaning toward the household's favourite
+    charts at this level (labpatterns.taste: the charts played most on this machine), by TASTE_PULL once 20 of them
+    play like this level, less with fewer, not at all under TASTE_MIN. 16ths never appear below level 8."""
+    t = labpatterns.taste(meter)
+    if not t:
+        return lambda key, value: value
+    w = labpatterns.TASTE_PULL * min(1.0, t['n'] / 20.0)
+
+    def lean(key, value):
+        if key == 'sixteenths' and meter < 8:
+            return value
+        return round(value + w * (float(t.get(key, value)) - value), 4)
+    return lean
 
 
 def style_defaults(meter):
-    """Generator settings for a level. jumps and freezes are shares of the steps, jacks the share of steps that
-    repeat the last arrow, repeat the chance a measure reuses the rhythm of an earlier one that sounds alike."""
+    """Generator settings for a level (official DDR medians). Shares of the steps: offbeats (8th-note off-beats, the
+    blue arrows), sixteenths (yellow), jumps, freezes, jacks (the same arrow again). repeat: the chance a measure
+    that sounds like an earlier one reuses its rhythm; motif_repeat: the chance it also reuses its arrows (else it
+    gets new arrows on that rhythm); mirror_repeats: how many of those come back mirrored; variety 0-1: how hard the
+    arrows avoid back-and-forth on two panels, overused panels and patterns used a moment ago; crossovers: true
+    allows crossovers and footswitches at any level, false rules them out; follow 0-1: how closely new arrows copy
+    the habits of the measures given to learn from (fill_from, like_measures, base)."""
     i = max(1, min(19, meter)) - 1
+    lean = level_lean(meter)
     return {
         'density': 1.0,                                                        # x steps per second for the level
-        'offbeats': 0.0 if meter <= 3 else 0.12 if meter <= 5 else 0.35 if meter <= 8 else 0.6,
-        'sixteenths': 0.0 if meter <= 7 else 0.15 if meter <= 9 else 0.4,
-        'jumps': _JUMPS[i],
-        'freezes': _FREEZES[i],
-        'jacks': _JACKS[i],
+        'offbeats': lean('offbeats', float(_EIGHTHS[i])),
+        'sixteenths': lean('sixteenths', float(_SIXTEENTHS[i])),
+        'jumps': lean('jumps', _JUMPS[i]),
+        'freezes': lean('freezes', _FREEZES[i]),
+        'jacks': lean('jacks', _JACKS[i]),
         'repeat': _REPEAT[i],
+        'motif_repeat': _MOTIF[i],
         'mirror_repeats': 0.25,
+        'variety': 0.5,
+        'follow': 0.6,
         'crossovers': meter >= 11,
         'mines': 0.0,
+        'offbeats_dir': '',            # 'more' / 'fewer' from adjust words: relative to what the music gives
+        'sixteenths_dir': '',
+        'layer': '',                   # 'vocals' / 'melody' / 'drums': steps follow that layer of the music
     }
 
 
+# The assistant says what should change in words ("adjust": {"holds": "more"}); the generator turns them into values
+# relative to the chart's own level, so a small local model never has to pick numbers (it copied example numbers
+# into every chart: 10% off-beats on a Beginner 3, density 1.2 on a Basic 5).
+ADJUST_KEYS = {'steps': 'density', 'holds': 'freezes', 'freezes': 'freezes', 'jumps': 'jumps', 'jacks': 'jacks',
+               'blue_notes': 'offbeats', 'offbeats': 'offbeats', 'eighths': 'offbeats', 'sixteenths': 'sixteenths',
+               'mines': 'mines', 'variety': 'variety', 'patterns': 'patterns', 'crossovers': 'crossovers',
+               'footswitches': 'crossovers', 'repeats': 'motif_repeat', 'follow': 'layer', 'layer': 'layer'}
+_MORE = ('more', 'add', 'increase', 'up', 'lots', 'some', 'higher', 'allow', 'yes', 'on', 'true')
+_FEWER = ('fewer', 'less', 'decrease', 'down', 'reduce', 'lower')
+_NONE = ('none', 'no', 'off', 'remove', 'avoid', 'zero', '0', 'never', 'false')
+
+
+def _as_bool(v):
+    """true/false from JSON booleans, numbers and words ('allow', 'avoid'...); None when it is neither."""
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        return bool(v)
+    w = str(v).strip().lower()
+    if w in ('true', 'yes', 'allow', 'on', '1', 'more'):
+        return True
+    if w in ('false', 'no', 'avoid', 'off', '0', 'none', 'fewer'):
+        return False
+    return None
+
+
+def current_shares(chart, bpm):
+    """What an existing chart has (shares of its steps), so "more holds" means more than this chart, not more
+    than the level's median: freezes, jumps, jacks, offbeats, sixteenths."""
+    if chart is None or not chart.notes:
+        return {}
+    s = chart.stats(bpm)
+    n = float(s.get('steps') or 0)
+    if n < 16:
+        return {}
+    ticks = {x.tick for x in chart.notes if x.kind != 'mine'}
+    return {'freezes': s.get('freezes', 0) / n, 'jumps': s.get('jumps', 0) / n, 'jacks': s.get('jack_pct', 0) / 100.0,
+            'offbeats': s.get('eighths_pct', 0) / 100.0,
+            'sixteenths': sum(1 for t in ticks if t % 12 == 0 and t % 24) / n}
+_STEP_UP = {'freezes': 0.04, 'jumps': 0.04, 'jacks': 0.08, 'offbeats': 0.08, 'sixteenths': 0.05, 'mines': 0.1}
+
+
+def resolve_style(meter, style=None, adjust=None, current=None):
+    """The style for a generate action: the numbers given (style) plus the words (adjust), each word turned into a
+    value relative to the level's own default: holds/jumps/jacks/blue_notes/sixteenths more (x1.7, at least a
+    little more), fewer (half), none; steps more/fewer (density 1.15/0.85); variety more (0.75, fewer repeated
+    measures of arrows) or less = patterns more (motifs come back when the music does); crossovers or
+    footswitches allow/avoid. current: the shares the chart being remade has now (current_shares), which "more"
+    and "fewer" start from. Returns (style, words it did not understand)."""
+    base = style_defaults(meter)
+    out = dict(style or {})
+    current = current or {}
+    unknown = []
+    for k, word in (adjust or {}).items() if isinstance(adjust, dict) else ():
+        key = ADJUST_KEYS.get(str(k).lower().strip().replace(' ', '_').replace('-', '_'))
+        w = str(word).lower().strip()
+        if key == 'layer':
+            w = {'vocal': 'vocals', 'singing': 'vocals', 'voice': 'vocals', 'instrument': 'instruments',
+                 'drum': 'drums', 'percussion': 'drums', 'none': 'mix', 'all': 'mix'}.get(w, w)
+            if w in FOLLOW_WORDS:
+                out['layer'] = '' if w == 'mix' else w
+            else:
+                unknown.append('%s: %s' % (k, word))
+            continue
+        more, fewer, none = w in _MORE, w in _FEWER, w in _NONE
+        if key is None or not (more or fewer or none):
+            unknown.append('%s: %s' % (k, word))
+            continue
+        if key == 'density':
+            out['density'] = 1.15 if more else 0.85 if fewer else out.get('density', 1.0)
+        elif key == 'crossovers':
+            out['crossovers'] = bool(more)
+        elif key in ('variety', 'patterns'):
+            varied = more if key == 'variety' else (fewer or none)
+            if varied:
+                out['variety'] = 0.75
+                out['motif_repeat'] = round(base['motif_repeat'] * 0.5, 3)
+            else:
+                out['variety'] = 0.25
+                out['motif_repeat'] = round(max(0.35, base['motif_repeat'] * 2), 3)
+                out['repeat'] = max(base['repeat'], 0.7)
+        elif key == 'motif_repeat':
+            out['motif_repeat'] = round(max(0.35, base['motif_repeat'] * 2) if more else base['motif_repeat'] * 0.4 if fewer else 0.0, 3)
+        else:
+            try:
+                cur = float(out[key]) if key in out and out[key] is not None else float(current.get(key, base[key]))
+            except (TypeError, ValueError):
+                cur = float(current.get(key, base[key]))
+            out[key] = round(0.0 if none else cur * 0.5 if fewer else max(cur * 1.7, cur + _STEP_UP[key]), 3)
+            if key in ('offbeats', 'sixteenths') and not none:
+                out[key + '_dir'] = 'fewer' if fewer else 'more'       # relative to what the music gives (_bias_for)
+    return out, unknown
+
+
+def clamp_style(meter, style):
+    """Keep an assistant's style inside what the chart's level can be: a Basic 5 stays a 5 whatever numbers come
+    in. Returns (style, notes on what was held back). Only for the assistant: the player's own measures (fill
+    in my style) are taken as they are."""
+    d = style_defaults(meter)
+    out, notes = dict(style or {}), []
+    caps = {'density': (0.8, 1.2),
+            'offbeats': (0.0, 0.04 if meter <= 3 else max(d['offbeats'] + 0.12, d['offbeats'] * 1.6)),
+            'sixteenths': (0.0, 0.03 if meter <= 6 else max(d['sixteenths'] + 0.08, d['sixteenths'] * 1.6)),
+            'jumps': (0.0, max(d['jumps'] * 2, d['jumps'] + 0.06)),
+            'freezes': (0.0, max(d['freezes'] * 2.5, d['freezes'] + 0.1)),
+            'jacks': (0.0, 0.5 if meter <= 5 else 0.3 if meter <= 9 else 0.2),
+            'mines': (0.0, 0.3), 'variety': (0.0, 0.85), 'motif_repeat': (0.0, 0.8), 'repeat': (0.0, 0.95),
+            'mirror_repeats': (0.0, 1.0), 'follow': (0.0, 1.0)}
+    names = {'density': 'step rate', 'offbeats': '8th off-beats', 'sixteenths': '16ths', 'jumps': 'jumps',
+             'freezes': 'freezes', 'jacks': 'jacks'}
+    if 'crossovers' in out:
+        b = _as_bool(out['crossovers'])
+        if b is None:
+            out.pop('crossovers')
+        else:
+            out['crossovers'] = b
+    for k, (lo, hi) in caps.items():
+        if k not in out or out[k] is None:
+            continue
+        try:
+            v = float(out[k])
+        except (TypeError, ValueError):
+            out.pop(k)
+            continue
+        c = round(min(hi, max(lo, v)), 3)
+        if abs(c - v) > 1e-6 and k in names:
+            notes.append('%s %g -> %g' % (names[k], round(v, 3), c))
+        out[k] = c
+    if out.get('crossovers') is True and meter < 7:
+        out.pop('crossovers')
+        notes.append('crossovers stay out below level 7')
+    return out, notes
+
+
+def official_variety(meter):
+    row = next((r for r in OFFICIAL_VARIETY if meter <= r[0][1]), OFFICIAL_VARIETY[-1])
+    return dict(zip(('jack%', 'UD swap%', 'LR swap%', 'two-panel%', 'arrow repeat%', 'patterns/100'), row[1:]))
+
+
+def chart_variety(notes):
+    """How varied a chart's arrows are (the numbers official charts are compared on): jack% (the same arrow
+    again), UD swap% / LR swap% (Up-Down and Left-Right back and forth), two-panel% (stretches of 8 steps on only
+    two panels), arrow repeat% (measures whose arrows repeat another measure exactly), patterns/100 (distinct
+    4-step arrow patterns per 100), and the share of each panel. None for charts under 16 steps."""
+    rows = {}
+    for n in notes:
+        if n.kind != 'mine':
+            rows.setdefault(n.tick, set()).add(n.col)
+    ticks = sorted(rows)
+    if len(ticks) < 16:
+        return None
+    seq = [min(rows[t]) if len(rows[t]) == 1 else -1 for t in ticks]
+    pairs = [(a, b) for a, b in zip(seq, seq[1:]) if a >= 0 and b >= 0]
+    win = [seq[k:k + 8] for k in range(len(seq) - 8)]
+    grams = [tuple(seq[k:k + 4]) for k in range(len(seq) - 3) if -1 not in seq[k:k + 4]]
+    by_m = {}
+    for t in ticks:
+        by_m.setdefault(t // MEASURE, []).append(tuple(sorted(rows[t])))
+    shapes = [tuple(v) for v in by_m.values() if len(v) >= 3]
+    panels = [0] * 4
+    for t in ticks:
+        for c in rows[t]:
+            panels[c] += 1
+    tot = float(sum(panels)) or 1.0
+    return {'jack%': 100.0 * sum(1 for a, b in pairs if a == b) / max(1, len(pairs)),
+            'UD swap%': 100.0 * sum(1 for a, b in pairs if {a, b} == {1, 2}) / max(1, len(pairs)),
+            'LR swap%': 100.0 * sum(1 for a, b in pairs if {a, b} == {0, 3}) / max(1, len(pairs)),
+            'two-panel%': 100.0 * sum(1 for w in win if -1 not in w and len(set(w)) <= 2) / max(1, len(win)),
+            'arrow repeat%': 100.0 * (len(shapes) - len(set(shapes))) / max(1, len(shapes)),
+            'patterns/100': 100.0 * len(set(grams)) / max(1, len(grams)),
+            'panels': [round(100 * x / tot) for x in panels]}
+
+
+def variety_words(notes, meter):
+    """One line comparing a chart's variety with official charts at its level, naming what is off."""
+    v = chart_variety(notes)
+    if not v:
+        return ''
+    o = official_variety(meter)
+    names = {'jack%': 'jacks', 'UD swap%': 'Up/Down back-and-forth', 'LR swap%': 'Left/Right back-and-forth',
+             'two-panel%': 'stretches on only two panels', 'arrow repeat%': 'measures repeating another measure\'s arrows',
+             'patterns/100': 'distinct 4-step patterns per 100 steps'}
+    parts, off = [], []
+    for k in ('jack%', 'UD swap%', 'LR swap%', 'two-panel%', 'arrow repeat%', 'patterns/100'):
+        parts.append('%s %.0f%s (official %d)' % (names[k], v[k], '' if k == 'patterns/100' else '%', o[k]))
+        if k == 'patterns/100':
+            if v[k] < o[k] * 0.7:
+                off.append('too few different patterns')
+        elif k in ('two-panel%', 'arrow repeat%'):
+            if v[k] > o[k] + 15:
+                off.append('too repetitive' if k == 'arrow repeat%' else 'stuck on two panels')
+        elif v[k] > o[k] * 2 + 8:
+            off.append('too many ' + names[k])
+    lean = [p for p, c in zip('LDUR', v['panels']) if c >= 38 or c <= 12]
+    if lean:
+        off.append('panels unbalanced (L/D/U/R %s)' % '/'.join(str(c) for c in v['panels']))
+    verdict = ('; '.join(sorted(set(off), key=off.index))) if off else 'about as varied as official charts'
+    return '%s. %s' % (verdict, ', '.join(parts))
+
+
 def level_target(meter, bpm):
-    """What official charts at this level look like at this tempo, in words for the AI assistant."""
+    """What charts at this level look like at this tempo (official medians, leaning toward this machine's favourite
+    charts when there are enough of them), in words for the AI assistant."""
     i = max(1, min(19, meter)) - 1
     per_measure = STEPS_PER_S[i + 1] * 4 * 60.0 / bpm
+    d = style_defaults(meter)
+    t = labpatterns.taste(meter)
+    fav = ('; the household\'s favourite charts at this level (%d played most on this machine) have jumps %d%%, freezes '
+           '%d%%, jacks %d%%, 8th-note off-beats %d%%, and the numbers above already lean halfway toward them' % (
+               t['n'], round(t['jumps'] * 100), round(t['freezes'] * 100), round(t['jacks'] * 100),
+               round(t['offbeats'] * 100))) if t else ''
     return ('%.1f steps per measure on average (%.2f per second), so 8 measures hold about %d steps: count them. '
             'Busy parts a little more, quiet parts fewer. Jumps %d%% of steps, freezes %d%%, jacks %d%%, 8th-note '
-            'off-beats %d%%, 16ths %d%%' % (
-                per_measure, STEPS_PER_S[i + 1], round(per_measure * 8), round(_JUMPS[i] * 100),
-                round(_FREEZES[i] * 100), round(_JACKS[i] * 100), round(_EIGHTHS[i] * 100), round(_SIXTEENTHS[i] * 100)))
+            'off-beats %d%%, 16ths %d%%%s' % (
+                per_measure, STEPS_PER_S[i + 1], round(per_measure * 8), round(d['jumps'] * 100),
+                round(d['freezes'] * 100), round(d['jacks'] * 100), round(d['offbeats'] * 100),
+                round(d['sixteenths'] * 100), fav))
 
 
 def placement_weights():
@@ -501,6 +882,11 @@ def placement_weights():
 SLOT_FEATURES = ['bias', 'downbeat', 'beat 3', 'beat 2 or 4', 'eighth', 'onset', 'onset on beat', 'onset on eighth',
                  'ddc', 'ddc on beat', 'ddc on eighth', 'ddc before', 'ddc after', 'ddc vs measure', 'ddc measure max',
                  'onset vs measure', 'loudness', 'quiet']
+# the layers of the music (labcues.layers, ranked within the song), each on beats / 8th off-beats / 16ths, and how much
+# singing is going on in the measure: official off-beats follow the vocals and melody, 16ths the snare
+LAYER_FEATURES = ['%s on %s' % (name, cls) for name in ('perc', 'kick', 'snare', 'hat', 'harm', 'vocal')
+                  for cls in ('beat', 'eighth', 'sixteenth')] + ['vocal busy', 'harm in vocal parts', 'perc in vocal-free parts']
+ALL_FEATURES = SLOT_FEATURES + LAYER_FEATURES
 
 
 def slot_features(an, diff):
@@ -523,7 +909,41 @@ def slot_features(an, diff):
             grid, grid * on, grid * eighth, d, d * on, d * eighth, before, after,
             d - d.mean(axis=1, keepdims=True), ones * d.max(axis=1, keepdims=True),
             grid - grid.mean(axis=1, keepdims=True), rel, (rel < 0.1).astype(np.float32)]
+    lay = an.get('layers') or {}
+    six = (k % 2 == 1).astype(np.float32)
+    ranks = {}
+    for name in ('perc', 'kick', 'snare', 'hat', 'harm', 'vocal'):
+        v = np.array(lay[name], np.float32)[:n] if name in lay and len(lay[name]) >= n else np.full((n, 16), 0.5, np.float32)
+        ranks[name] = v
+        cols += [v * on, v * eighth, v * six]
+    busy = ranks['vocal'].mean(axis=1, keepdims=True) * ones
+    cols += [busy, ranks['harm'] * busy, ranks['perc'] * (1.0 - busy)]
     return np.stack(cols, axis=2).astype(np.float32)
+
+
+_FOLLOW = {'vocals': ('vocal',), 'instruments': ('harm',), 'melody': ('harm', 'vocal'), 'drums': ('perc', 'snare', 'kick')}
+FOLLOW_WORDS = ('vocals', 'instruments', 'melody', 'drums', 'mix')
+
+
+def follow_boost(an, layer, m_from=None, m_to=None, strength=2.0):
+    """Logit to add to each slot [measures, 16] so steps follow one layer of the music: 'vocals' (pitched note
+    starts where a lyric line is sung; the vocal stem when Demucs is installed, else pitched starts in the voice's
+    band), 'instruments' (melody and chords without the voice: violin, synth, guitar), 'melody' (both), 'drums'
+    (hits) or 'mix'/'' (none: the fitted model decides)."""
+    names = _FOLLOW.get(str(layer or '').lower())
+    lay = (an or {}).get('layers') or {}
+    n = len(an.get('grid') or [])
+    if not names or not lay or not n:
+        return None
+    v = np.mean([np.array(lay[x], np.float32)[:n] for x in names if x in lay], axis=0)
+    boost = strength * (v - 0.5) * 2.0
+    if layer == 'vocals' and an.get('sung'):
+        sung = np.array(an['sung'][:n] + [0] * max(0, n - len(an['sung'])), np.float32)[:, None]
+        boost = boost * sung - (1.0 - sung) * 0.0
+    out = np.zeros((n, 16), np.float32)
+    a, b = max(0, (m_from or 1) - 1), min(n, m_to or n)
+    out[a:b] = boost[a:b]
+    return out
 
 
 def slot_probs(an, diff, meter, st=None):
@@ -534,16 +954,19 @@ def slot_probs(an, diff, meter, st=None):
     if not w or not an or not an.get('ddc') or len(an['ddc']) < len(an.get('grid') or []):
         return None
     i = next((i for i, (a, b) in enumerate(w['levels']) if meter <= b), len(w['levels']) - 1)
-    logit = slot_features(an, diff) @ np.array(w['bands'][i], np.float32)
-    k = np.arange(16)
-    if st:
-        base = style_defaults(meter)
-        for key, mask in (('offbeats', k % 4 == 2), ('sixteenths', k % 2 == 1)):
-            if st[key] <= 0:
-                logit[:, mask] = -30.0
-            elif st[key] != base[key]:
-                logit[:, mask] += 1.5 * np.log((st[key] + 0.05) / (base[key] + 0.05))
-    return 1.0 / (1.0 + np.exp(-logit))
+    x = slot_features(an, diff)
+    names = w.get('features') or SLOT_FEATURES
+    cols = [ALL_FEATURES.index(nm) for nm in names if nm in ALL_FEATURES]
+    if len(cols) != len(names):
+        return None
+    # weights fitted on the same kind of layers the song was read with (separated stems or the pitched/struck split)
+    bands = w.get('bands_' + str(an.get('layer_source', 'hpss'))) or w['bands']
+    logit = x[:, :, cols] @ np.array(bands[i], np.float32)
+    if st and st.get('layer'):
+        boost = follow_boost(an, st['layer'], st.get('_from'), st.get('_to'))
+        if boost is not None:
+            logit = logit + boost
+    return 1.0 / (1.0 + np.exp(-logit))          # off-beat and 16th shares are steered in _bias_for
 
 
 def _counts(loud, ref, m, target, measure_s):
@@ -590,23 +1013,173 @@ def _rhythm_onsets(an, st, meter, lo_m, hi_m, target, measure_s, rng):
     return rhythm, copied
 
 
-def _rhythm_learned(an, probs, st, lo_m, hi_m, target, measure_s, rng):
-    """Same step count per measure as the first version, on the slots the fitted model thinks likeliest.
-    (On held-out official songs this beat both the first version and taking the model's own expected counts.)"""
+def _slot_class(k):
+    return 0 if k % 4 == 0 else 1 if k % 2 == 0 else 2          # beat, 8th off-beat, 16th
+
+
+def _choose(p, grid_row, n, bias, allowed=None, rng=None):
+    """n slots of one measure by the placement model's probabilities, each class (beat, 8th off-beat, 16th)
+    weighted by exp(bias[class]); an off-beat or 16th only where the model gives it a chance or the onset grid
+    has a hit, and never when its bias is -inf (the style asked for none)."""
+    jitter = np.array([rng.random() for _ in range(16)]) * 1e-3 if rng else np.zeros(16)
+    scored = []
+    for k in range(16):
+        if allowed is not None and k not in allowed:
+            continue
+        c = _slot_class(k)
+        b = bias[c]
+        if b == -np.inf:
+            continue
+        if allowed is None:
+            if c == 0 and p[k] <= 0.02:
+                continue
+            if c and not (p[k] > 0.02 or (b > 0 and (p[k] > 0.005 or (grid_row is not None and grid_row[k] >= 0.3)))):
+                continue
+        scored.append((p[k] * np.exp(b) + jitter[k], k))
+    scored.sort(reverse=True)
+    return sorted(k for _, k in scored[:n])
+
+
+def _bias_for(picks, st, explicit):
+    """One bias per class for the whole chart: 0 (the placement model's own choice) unless the style asked for an
+    off-beat or 16th share, then the bias that gives that share (bisection; -inf for a share of 0). picks(bias)
+    returns the chart's slots for a bias, the way the generator will really lay them out (copied measures
+    included). Same bias everywhere, so measures that sound alike still get the same rhythm and the steps stay
+    where the music has something."""
+    bias = [0.0, 0.0, 0.0]
+    if 'offbeats' in explicit and float(st['offbeats']) <= 0 and 'sixteenths' not in explicit:
+        bias[2] = -np.inf                  # "no off-beats" means quarter notes only, not 16ths in their place
+    for c, key in ((1, 'offbeats'), (2, 'sixteenths')):
+        if key not in explicit:
+            continue
+        want = float(st[key])
+        if want <= 0:
+            bias[c] = -np.inf
+            continue
+
+        def share(b):
+            trial = list(bias)
+            trial[c] = b
+            ks = [k for row in picks(trial) for k in row]
+            return sum(1 for k in ks if _slot_class(k) == c) / float(len(ks) or 1)
+        direction = st.get(key + '_dir')
+        if direction == 'atleast':         # the household's taste at this level: a floor, never fewer than the music gives
+            if share(0.0) >= want:
+                continue
+        elif direction:
+            natural = share(0.0)           # "fewer blue notes" never adds any; "more" always adds a few
+            want = min(want, natural * 0.5) if direction == 'fewer' else (natural + 0.05 if natural >= want else want)
+            if want <= 0:
+                bias[c] = -np.inf
+                continue
+        lo, hi = -8.0, 8.0
+        s_lo, s_hi = share(lo), share(hi)
+        for _ in range(14):
+            mid = (lo + hi) / 2.0
+            s_mid = share(mid)
+            if s_mid < want:
+                lo, s_lo = mid, s_mid
+            else:
+                hi, s_hi = mid, s_mid
+        # copied measures make the share move in steps: keep the side of the last step nearer the asked share
+        bias[c] = lo if abs(s_lo - want) <= abs(s_hi - want) else hi
+    return bias
+
+
+def _rhythm_learned(an, probs, st, lo_m, hi_m, target, measure_s, rng, explicit=()):
+    """Same step count per measure as the first version, on the slots the fitted model thinks likeliest (on
+    held-out official songs this beat both the first version and the model's own expected counts). When the style
+    asks for an off-beat or 16th share, one chart-wide bias gets it (_bias_for). A measure that sounds like an
+    earlier one reuses its rhythm with the chance st['repeat']."""
     loud = np.array(an['loudness'], dtype=np.float32)
+    grid = np.array(an['grid'], dtype=np.float32)
     same = an.get('same_as') or [-1] * len(probs)
     ref = float(np.percentile(loud[loud > 0], 90)) if (loud > 0).any() else 1.0
-    rhythm, copied = {}, {}
-    for m in range(lo_m - 1, hi_m):
+    ms = list(range(lo_m - 1, hi_m))
+    ns = {m: _counts(loud, ref, m, target, measure_s) for m in ms}
+    copied = {}
+    for m in ms:
         src = same[m] if m < len(same) else -1
-        if src >= 0 and src in rhythm and rng.random() < st['repeat']:
-            rhythm[m] = list(rhythm[src])
-            copied[m] = src
-            continue
+        if lo_m - 1 <= src < m and rng.random() < st['repeat']:
+            copied[m] = copied.get(src, src)
+
+    def lay_out(bias, r=None):
+        out = {}
+        for m in ms:
+            out[m] = list(out[copied[m]]) if m in copied else \
+                _choose(probs[m], grid[m] if m < len(grid) else None, ns[m], bias, rng=r)
+        return out
+    bias = _bias_for(lambda b: lay_out(b).values(), st, explicit)
+    return lay_out(bias, rng), copied
+
+
+def _rhythm_from(base_by_m, an, probs, st, lo_m, hi_m, target, measure_s, rng, up, explicit=()):
+    """Rhythm built from another difficulty's chart. up: keep every step of the easier chart and add steps where
+    the placement model wants them at this level; else keep the steps of the harder chart that this level would
+    have, so the easier chart is a lighter version of the same motifs. Returns (rhythm of added slots, kept ticks)."""
+    loud = np.array(an['loudness'], dtype=np.float32)
+    grid = np.array(an['grid'], dtype=np.float32)
+    ref = float(np.percentile(loud[loud > 0], 90)) if (loud > 0).any() else 1.0
+    plan = []
+    for m in range(lo_m - 1, hi_m):
+        base_ticks = sorted(base_by_m.get(m, ()))
+        base_slots = {(t % MEASURE) // 12 for t in base_ticks if t % 12 == 0}
         n = _counts(loud, ref, m, target, measure_s)
-        order = np.argsort(-(probs[m] + np.array([rng.random() for _ in range(16)]) * 1e-3))
-        rhythm[m] = sorted(int(k) for k in order[:n] if probs[m][k] > 0.02)
-    return rhythm, copied
+        p = probs[m] if probs is not None and m < len(probs) else np.full(16, 0.5)
+        g = grid[m] if m < len(grid) else None
+        if up:
+            free = set(range(16)) - {(t % MEASURE) // 12 for t in base_ticks}
+            plan.append((m, base_ticks, p, g, max(0, n - len(base_ticks)), free))
+        else:
+            plan.append((m, base_ticks, p, g, min(n, len(base_slots)), base_slots))
+    bias = _bias_for(lambda b: [(_choose(p, g, n, b, allowed) if n else []) + ([] if not up else
+                                [(t % MEASURE) // 12 for t in base_ticks if t % 12 == 0])
+                                for _, base_ticks, p, g, n, allowed in plan], st, explicit)
+    rhythm, fixed = {}, set()
+    for m, base_ticks, p, g, n, allowed in plan:
+        picked = _choose(p, g, n, bias, allowed, rng) if n else []
+        if up:
+            fixed.update(base_ticks)
+            rhythm[m] = picked
+        else:
+            fixed.update(m * MEASURE + k * 12 for k in picked)
+            rhythm[m] = []
+    return rhythm, fixed
+
+
+class MotifModel:
+    """The arrow habits of a handful of measures (the player's recording, measures they point at, another
+    difficulty of the song): how likely each next panel is after the last two, given the gap. The generator mixes
+    it with the official-chart patterns (style 'follow'), so new measures dance like the ones given."""
+
+    def __init__(self, notes):
+        import labpatterns
+        self.lp = labpatterns
+        self.c = np.zeros((len(labpatterns.GAP_EDGES) + 1, 11, 11, 4), np.float32)
+        rows = {}
+        for n in notes:
+            if n.kind != 'mine':
+                rows[n.tick] = rows.get(n.tick, 0) | (1 << n.col)
+        hist, last = [10, 10], None
+        for t in sorted(rows):
+            tok = labpatterns.token(rows[t])
+            if tok is None:
+                continue
+            if tok < 4 and last is not None:
+                self.c[labpatterns.gap_bucket(t - last), hist[-2], hist[-1], tok] += 1
+            hist.append(tok)
+            last = t
+        self.steps = int(self.c.sum())
+
+    def probs(self, gap, hist):
+        h = ([10, 10] + list(hist))[-2:]
+        g = self.lp.gap_bucket(gap)
+        p = np.full(4, 0.25)
+        for c in (self.c.sum(axis=(0, 1, 2)), self.c[g].sum(axis=(0, 1)), self.c[g, :, h[1]].sum(axis=0), self.c[g, h[0], h[1]]):
+            n, types = c.sum(), (c > 0).sum()
+            if n > 0:
+                p = (c + types * p) / (n + types)
+        return p
 
 
 class ArrowPicker:
@@ -616,9 +1189,13 @@ class ArrowPicker:
     where each foot is, the panels it reaches without crossing over) with hand-set weights.
     turns: weight for Left-middle-Right turns within two beats (below 1 fewer, above 1 more; patterns only)."""
 
-    def __init__(self, meter, st, rng, patterns=None, band=None, turns=1.0):
+    def __init__(self, meter, st, rng, patterns=None, band=None, turns=1.0, crossovers=None, source=None):
         self.meter, self.st, self.rng, self.pat = meter, st, rng, patterns
         self.band, self.turns = band, turns
+        self.crossovers = crossovers                # True/False when the style asks; None: by level
+        self.source = source if source is not None and source.steps >= 8 else None
+        self.variety = max(0.0, min(1.0, float(st.get('variety', 0.5))))
+        self.jack_target = float(st['jacks'])
         self.dp = {(0, 3, None): 0.0}      # where the feet can be and how awkward getting there was (labfeet)
         self.jack_scale = st['jacks'] / max(0.01, style_defaults(meter)['jacks'])
         self.feet = {'L': 0, 'R': 3}
@@ -645,13 +1222,17 @@ class ArrowPicker:
         foot, held = self._mover(t)
         if self.pat is not None:
             p = self.pat.probs(self.band, gap, self.hist)
+            if self.source is not None:
+                f = max(0.0, min(1.0, float(self.st.get('follow', 0.6))))
+                p = (1.0 - f) * p + f * self.source.probs(gap, self.hist)
             quick = self.meter <= 7 and gap < TICKS and self.last_p in (1, 2)
+            jack_w = self.jack_scale * self._jack_steer()
             out = []
             for c in range(4):
                 if c in held or (quick and c == 3 - self.last_p):
                     continue
                 jack = c == self.last_p
-                w = float(p[c]) * (self.jack_scale if jack else 1.0) * self._foot_factor(t, c, held)
+                w = float(p[c]) * (jack_w if jack else 1.0) * self._foot_factor(t, c, held) * self._variety(c)
                 if self.turns != 1.0 and self._turn(t, c):
                     w *= self.turns
                 out.append((c, w, jack))
@@ -675,6 +1256,43 @@ class ArrowPicker:
             out = [(c, w * (1 - share) / rest, False) for c, w, _ in out] if rest else []
             out.append((self.last_p, share if out else 1.0, True))
         return self._pitch(out, pitch_now, 1.6) or [(self.feet[foot], 1.0, False)]
+
+    def _singles(self, n):
+        return [x for x in self.hist[-n:] if x < 4]
+
+    def _jack_steer(self):
+        """Keeps the chart's jack share near the style's: more willing to jack when it has had fewer than asked
+        over the last couple of dozen steps, less when more."""
+        s = self._singles(25)
+        if len(s) < 6:
+            return 1.0
+        rate = sum(1 for a, b in zip(s, s[1:]) if a == b) / float(len(s) - 1)
+        return float(min(4.0, max(0.25, np.exp(4.0 * (self.jack_target - rate)))))
+
+    def _variety(self, c):
+        """Holds back the dull choices, more with a higher style 'variety': continuing a back-and-forth between two
+        panels (stronger the longer it has gone on), a panel used much more than the others lately, and a 4-step
+        pattern used a moment ago. Official charts do all of these sometimes; the Lab's charts did them too often."""
+        if self.variety <= 0:
+            return 1.0
+        k = 2.0 * self.variety
+        s = self._singles(24)
+        f = 1.0
+        if len(s) >= 3 and s[-1] != s[-2] and c == s[-2]:
+            run = 2
+            while run < len(s) and s[-run - 1] == s[-run + 1] and s[-run - 1] != s[-run]:
+                run += 1
+            if run >= 3:
+                f *= float(np.exp(-0.35 * k * (run - 2)))
+        last = s[-16:]
+        if len(last) >= 8:
+            f *= ((len(last) / 4.0 + 1.0) / (last.count(c) + 1.0)) ** (0.5 * k)
+        h = self.hist[-32:]
+        if len(h) >= 4:
+            g = tuple(h[-3:]) + (c,)
+            occ = sum(1 for i in range(len(h) - 3) if tuple(h[i:i + 4]) == g)
+            f *= (1.0 / (1.0 + occ)) ** (0.4 * k)
+        return f
 
     def _pitch(self, out, pitch_now, nudge):
         """Up when the melody jumps up, Down when it drops (a nudge, not a rule)."""
@@ -711,10 +1329,21 @@ class ArrowPicker:
         if extra >= 4:
             # crossovers: none below 8; above, fewer than the patterns alone would pick, because the picker only
             # looks one step ahead and an unresolved crossover turns into a doublestep (tuned on held-out songs:
-            # this brings doublesteps down to the official charts' rate)
+            # this brings doublesteps down to the official charts' rate). The style can ask for them or rule them out.
+            if self.crossovers is True:
+                return 0.6
+            if self.crossovers is False:
+                return 0.02
             return 0.05 if self.meter < 8 else 0.3 if self.meter < 13 else 0.5
-        if extra >= 3 and self.meter < 10:
-            return 0.15
+        if extra >= 3:
+            # footswitches: official charts have about 0.1 per 100 steps at levels 4-5 and 0.4 at 6-9; the picker made
+            # twice that, and players called it out ("too many footswitches for a 5")
+            if self.crossovers is True:
+                return 0.6
+            if self.meter < 8 or self.crossovers is False:
+                return 0.05
+            if self.meter < 10:
+                return 0.15
         return 1.0
 
     def _dp_advance(self, t, cols):
@@ -830,8 +1459,30 @@ def _freezes(an, events, ticks, grid, loud, ref, total, st, meter):
     return holds
 
 
-def generate(project, chart, style=None, seed=None, m_from=None, m_to=None):
-    """Replace the notes of `chart` (or only measures m_from..m_to) with a generated pattern. Returns a summary string."""
+def _style(meter, style):
+    """The level's defaults with the asked values on top (numbers as floats, crossovers as given)."""
+    st = style_defaults(meter)
+    for k, v in (style or {}).items():
+        if k not in st or v is None:
+            continue
+        if isinstance(st[k], bool):
+            b = _as_bool(v)
+            if b is not None:
+                st[k] = b
+        elif isinstance(st[k], str):
+            st[k] = str(v)
+        else:
+            try:
+                st[k] = float(v)
+            except (TypeError, ValueError):
+                pass
+    return st
+
+
+def generate(project, chart, style=None, seed=None, m_from=None, m_to=None, base=None, source=None):
+    """Replace the notes of `chart` (or only measures m_from..m_to) with a generated pattern. Returns a summary string.
+    base: another difficulty's LChart to build from (harder: keep all its steps and add; easier: keep the ones this
+    level would have; its arrows stay). source: notes whose arrow habits the new arrows follow (style 'follow')."""
     import labpatterns
     if not project.ensure_grid():
         raise ValueError('the rhythm grid is being read for this timing; try again in a moment')
@@ -839,10 +1490,14 @@ def generate(project, chart, style=None, seed=None, m_from=None, m_to=None):
     if not an:
         raise ValueError('the song has not been analysed yet')
     meter = max(1, min(19, chart.meter))
-    st = style_defaults(meter)
-    for k, v in (style or {}).items():
-        if k in st:
-            st[k] = type(st[k])(v) if not isinstance(st[k], bool) else bool(v)
+    st = _style(meter, style)
+    explicit = {k for k, v in (style or {}).items() if v is not None}
+    if 'offbeats' not in explicit and st['offbeats'] >= _EIGHTHS[meter - 1] + 0.02:
+        # this machine's favourite charts use more blue 8ths at this level than official ones (labpatterns.taste):
+        # at least that share, more where the music calls for it
+        st = dict(st, offbeats_dir=st.get('offbeats_dir') or 'atleast')
+        explicit = explicit | {'offbeats'}
+    crossovers = _as_bool((style or {}).get('crossovers')) if (style or {}).get('crossovers') is not None else None
     if seed is None:
         seed = zlib.crc32(('%s|%s|%d|%d' % (project.title, chart.diff, meter, project.gen_count)).encode('utf-8'))
     rng = random.Random(seed)
@@ -855,69 +1510,132 @@ def generate(project, chart, style=None, seed=None, m_from=None, m_to=None):
     measure_s = 4 * 60.0 / project.bpm
     ref = float(np.percentile(loud[loud > 0], 90)) if (loud > 0).any() else 1.0
     target = STEPS_PER_S.get(meter, 8.0) * max(0.2, st['density'])
+    a_tick, b_tick = (lo_m - 1) * MEASURE, hi_m * MEASURE
 
-    # 1) rhythm per measure, as 16th slots 0..15
+    # 1) rhythm per measure, as 16th slots 0..15 (plus, when building from another chart, its steps that stay)
+    st['_from'], st['_to'] = lo_m, hi_m
     probs = slot_probs(an, chart.diff, meter, st) if PLACEMENT == 'learned' else None
-    if probs is not None:
-        rhythm, copied = _rhythm_learned(an, probs, st, lo_m, hi_m, target, measure_s, rng)
+    fixed_rows, fixed_holds = {}, {}
+    copied = {}
+    if base is not None:
+        up = base.meter <= meter
+        base_by_m = {}
+        for n in base.notes:
+            if n.kind != 'mine' and a_tick <= n.tick < b_tick:
+                base_by_m.setdefault(n.tick // MEASURE, set()).add(n.tick)
+        rhythm, keep_ticks = _rhythm_from(base_by_m, an, probs, st, lo_m, hi_m, target, measure_s, rng, up, explicit)
+        for n in base.notes:
+            if n.kind == 'mine' or n.tick not in keep_ticks:
+                continue
+            fixed_rows.setdefault(n.tick, []).append(n.col)
+            if n.kind in ('hold', 'roll'):
+                fixed_holds[(n.tick, n.col)] = (n.kind, n.length)
+        if source is None:
+            source = [n for n in base.notes if a_tick <= n.tick < b_tick]
+    elif probs is not None:
+        rhythm, copied = _rhythm_learned(an, probs, st, lo_m, hi_m, target, measure_s, rng, explicit)
     else:
         rhythm, copied = _rhythm_onsets(an, st, meter, lo_m, hi_m, target, measure_s, rng)
 
     events = []                   # [tick, measure, slot]
     for m in sorted(rhythm):
-        events += [[m * MEASURE + k * 12, m, k] for k in rhythm[m]]
+        events += [[m * MEASURE + k * 12, m, k] for k in rhythm[m] if m * MEASURE + k * 12 not in fixed_rows]
+    events += [[t, t // MEASURE, (t % MEASURE) // 12] for t in fixed_rows]
+    events.sort()
     ticks = [e[0] for e in events]
+    new_events = [e for e in events if e[0] not in fixed_rows]
 
-    # 2) freezes, 3) jumps on the strongest downbeats
+    # 2) freezes, 3) jumps on the strongest downbeats (counting what a base chart already has)
     holds = _freezes(an, events, ticks, grid, loud, ref, total, st, meter)
+    holds = {t: v for t, v in holds.items() if t not in fixed_rows}
+    if fixed_rows:
+        have = len(fixed_holds)
+        want = int(round(len(events) * st['freezes']))
+        holds = dict(sorted(holds.items(), key=lambda kv: -kv[1])[:max(0, want - have)])
     jumps = set()
     if st['jumps'] > 0:
-        need = int(round(st['jumps'] * len(events)))
+        need = int(round(st['jumps'] * len(events))) - sum(1 for cols in fixed_rows.values() if len(cols) > 1)
         space = TICKS if meter <= 5 else TICKS // 2
         cands = sorted(((grid[m, k], t) for i, (t, m, k) in enumerate(events)
-                        if k in (0, 8) and t not in holds
+                        if k in (0, 8) and t not in holds and t not in fixed_rows
                         and (i == 0 or t - ticks[i - 1] >= space) and (i + 1 == len(ticks) or ticks[i + 1] - t >= space)),
                        reverse=True)
-        jumps = {t for _, t in cands[:need]}
+        jumps = {t for _, t in cands[:max(0, need)]}
 
-    # 4) arrows with a two-foot model
+    # 4) arrows: official-chart patterns through a two-foot model, kept varied, following what it was given to learn
     pat = labpatterns.current() if ARROWS == 'patterns' else None
     band = labpatterns.band_of(labpatterns.level_of_density(target)) if pat is not None else None
-    turns = {True: 2.0, False: 0.1}.get((style or {}).get('crossovers'), 1.0)    # only when asked for
-    feet = ArrowPicker(meter, st, rng, pat, band, turns)
+    turns = {True: 2.0, False: 0.1}.get(crossovers, 1.0)    # only when asked for
+    learn = MotifModel(source) if source else None
+    feet = ArrowPicker(meter, st, rng, pat, band, turns, crossovers, learn)
     arrows = {}
-    mirror_measure = {}
+    mode = {}                     # copied measure -> 'exact' / 'mirror' / 'fresh' arrows
     for t, m, k in events:
-        p_now = pitch[m][k] if pitch and m < len(pitch) else 0
-        if m in copied:
-            src_t = copied[m] * MEASURE + (t - m * MEASURE)
-            if src_t in arrows:
-                if m not in mirror_measure:
-                    mirror_measure[m] = rng.random() < st['mirror_repeats']
-                ps = arrows[src_t]
-                if mirror_measure[m]:
-                    ps = tuple(sorted(3 - p for p in ps))
-                arrows[t] = ps
-                feet.observe(t, ps, p_now)
-                if t in holds and len(ps) == 1:
-                    feet.hold(ps[0], t + holds[t])
+        p_now = pitch[m][k] if pitch and m < len(pitch) and k < len(pitch[m]) else 0
+        if t in fixed_rows:
+            cols = tuple(sorted(fixed_rows[t]))
+            held = [c for c, e in feet.held.items() if e >= t]
+            if base is not None and not up and len(cols) == 1 and (cols[0] in held or feet._foot_factor(t, cols[0], held) < 0.2):
+                c = feet.choose(t, p_now)                 # a step left awkward by the ones taken out: choose again
+                arrows[t] = (c,)
+                if (t, cols[0]) in fixed_holds:
+                    fixed_holds[(t, c)] = fixed_holds.pop((t, cols[0]))
+                    feet.hold(c, t + fixed_holds[(t, c)][1])
                 continue
+            arrows[t] = cols
+            feet.observe(t, cols, p_now)
+            for c in cols:
+                if (t, c) in fixed_holds and len(cols) == 1:
+                    feet.hold(c, t + fixed_holds[(t, c)][1])
+            continue
+        if m in copied:
+            if m not in mode:
+                r = rng.random()
+                mode[m] = ('mirror' if rng.random() < st['mirror_repeats'] else 'exact') if r < st['motif_repeat'] else 'fresh'
+            src_t = copied[m] * MEASURE + (t - m * MEASURE)
+            if mode[m] != 'fresh' and src_t in arrows:
+                ps = arrows[src_t]
+                if mode[m] == 'mirror':
+                    ps = tuple(sorted(3 - p for p in ps))
+                held = [c for c, e in feet.held.items() if e >= t]
+                if not any(p in held for p in ps):
+                    arrows[t] = ps
+                    feet.observe(t, ps, p_now)
+                    if t in holds and len(ps) == 1:
+                        feet.hold(ps[0], t + holds[t])
+                    continue
         if t in jumps:
             arrows[t] = feet.jump(t)
             continue
         c = feet.choose(t, p_now)
         arrows[t] = (c,)
         if t in holds:
-            feet.hold(c, t + holds[t])
+            # a new freeze ends before a kept step of the other chart in its column (it would swallow that step)
+            nxt = min((f for f, cols in fixed_rows.items() if f > t and c in cols), default=None)
+            if nxt is not None and t + holds[t] >= nxt:
+                length = (nxt - t - 12) // 12 * 12
+                if length >= 12:
+                    holds[t] = length
+                else:
+                    del holds[t]
+            if t in holds:
+                feet.hold(c, t + holds[t])
 
-    a, b = (lo_m - 1) * MEASURE, hi_m * MEASURE
-    chart.notes = [n for n in chart.notes if not a <= n.tick < b]
+    chart.notes = [n for n in chart.notes if not a_tick <= n.tick < b_tick]
+    swung = bool(an.get('swung'))
+
+    def sw(t):
+        """In a swung song an off-beat 8th sounds at 2/3 of the beat: write it on the triplet."""
+        return t + 8 if swung and t % TICKS == TICKS // 2 else t
     for t, ps in arrows.items():
         for p in ps:
-            if t in holds and len(ps) == 1:
-                chart.notes.append(LNote(t, p, 'hold', holds[t]))
+            if (t, p) in fixed_holds and len(ps) == 1:
+                kind, length = fixed_holds[(t, p)]
+                chart.notes.append(LNote(t, p, kind, length))
+            elif t in holds and len(ps) == 1:
+                chart.notes.append(LNote(sw(t), p, 'hold', max(12, sw(t + holds[t]) - sw(t))))
             else:
-                chart.notes.append(LNote(t, p))
+                chart.notes.append(LNote(sw(t) if t not in fixed_rows else t, p))
     if st['mines'] > 0:
         for t, ps in list(arrows.items()):
             if len(ps) == 1 and rng.random() < st['mines'] * 0.2:
@@ -930,13 +1648,24 @@ def generate(project, chart, style=None, seed=None, m_from=None, m_to=None):
     s = chart.stats(project.bpm)
     where = 'measures %d-%d' % (lo_m, hi_m) if (m_from or m_to) else 'the whole song'
     how = []
+    if base is not None:
+        how.append('built from %s %d (%s)' % (simfile.DIFF_NAMES.get(base.diff, base.diff), base.meter,
+                                              'all its steps kept' if up else 'its steps thinned'))
+    if learn is not None and learn.steps >= 8 and base is None:
+        how.append('arrows following %d steps given as a model' % learn.steps)
     if probs is not None:
         how.append('steps placed by the model fitted on official charts')
     if pat is not None:
         how.append('arrows from %s' % pat.source)
-    return 'generated %s %d over %s: %d steps, %d jumps, %d freezes, %.1f steps/s%s' % (
+    v = chart_variety([n for n in chart.notes if a_tick <= n.tick < b_tick])
+    vtxt = (', jacks %.0f%%, measures repeating arrows %.0f%%' % (v['jack%'], v['arrow repeat%'])) if v else ''
+    plays = labpatterns.level_of_density(s.get('steps_per_s', 0)) if s.get('steps_per_s') else meter
+    if abs(plays - meter) >= 2:
+        vtxt += ' (the step rate is more like level %d)' % plays
+    return 'generated %s %d over %s: %d steps, %d jumps, %d freezes, %.1f steps/s, 8th off-beats %d%%%s%s' % (
         simfile.DIFF_NAMES.get(chart.diff, chart.diff), chart.meter, where, s['steps'], s.get('jumps', 0),
-        s.get('freezes', 0), s.get('steps_per_s', 0), (' (%s)' % '; '.join(how)) if how else '')
+        s.get('freezes', 0), s.get('steps_per_s', 0), s.get('eighths_pct', 0), vtxt,
+        (' (%s)' % '; '.join(how)) if how else '')
 
 
 def _weighted(rng, items):
@@ -1093,9 +1822,9 @@ def style_of(chart, bpm, m_from, m_to):
              'freezes': round(sum(1 for n in part.notes if n.kind in ('hold', 'roll')) / len(ticks), 3),
              'jacks': round(sum(1 for x, y in zip(singles, singles[1:]) if x == y) / max(1, len(singles) - 1), 3)}
     if eighths > 0.02 or base['offbeats'] > 0:
-        style['offbeats'] = round(max(0.05, min(1.0, eighths * 2.2)), 2) if eighths > 0.02 else 0.0
+        style['offbeats'] = round(eighths, 3)
     if sixteenths > 0.02 or base['sixteenths'] > 0:
-        style['sixteenths'] = round(max(0.05, min(1.0, sixteenths * 2.5)), 2) if sixteenths > 0.02 else 0.0
+        style['sixteenths'] = round(sixteenths, 3)
     return style
 
 
@@ -1123,12 +1852,13 @@ def fill_from(project, chart, m_from, m_to, everything=False):
         if m < a:
             gaps.append((m, a - 1))
         m = max(m, b + 1)
+    learn = [n.copy() for n in chart.in_measures(m_from, m_to)]      # the player's arrows: new measures dance like them
     for a, b in gaps:
         saved = [n for n in chart.notes if not (a - 1) * MEASURE <= n.tick < b * MEASURE]
-        generate(project, chart, style, None, a, b)
+        generate(project, chart, style, None, a, b, source=learn)
         chart.notes = saved + [n for n in chart.notes if (a - 1) * MEASURE <= n.tick < b * MEASURE]
         _fix_overlaps(chart)
-    return 'kept measures %d-%d as the model%s; generated %s in that style (%s)' % (
+    return 'kept measures %d-%d as the model (rhythm style and arrow habits)%s; generated %s in that style (%s)' % (
         m_from, m_to, ', copied to ' + ', '.join(copied) if copied else '',
         ', '.join('%d-%d' % g for g in gaps) or 'nothing else',
         ', '.join('%s %s' % (k, v) for k, v in style.items()))
@@ -1137,13 +1867,30 @@ def fill_from(project, chart, m_from, m_to, everything=False):
 # ---------------------------------------------------------------------------- actions (from the AI)
 
 ACTION_HELP = """\
-{"do":"generate","difficulty":"Easy","meter":5,"from_measure":1,"to_measure":40,"seed":7,
- "style":{"density":1.0,"offbeats":0.12,"sixteenths":0,"jumps":0.08,"freezes":0.06,"jacks":0.19,"repeat":0.88,"mirror_repeats":0.25,"crossovers":false,"mines":0}}
-    builds a chart from the song's analysed rhythm, placing steps where official charts at that level would
-    (from/to/seed/style optional; leave out style values you don't want to change, since each level has its own).
-    density multiplies the level's usual step rate; jumps, freezes and jacks are shares of the steps (official
-    charts: jumps 0.04-0.12, freezes 0.03-0.09, jacks 0.25 at levels 1-4 down to 0.05 from 10); offbeats and
-    sixteenths 0-1 (0 = none); repeat 0-1; crossovers true/false; mines 0-1
+{"do":"generate","difficulty":"Easy","meter":5}
+{"do":"generate","difficulty":"Easy","meter":5,"adjust":{"holds":"more","crossovers":"avoid"}}
+{"do":"generate","difficulty":"Challenge","meter":15,"base":"Hard"}
+{"do":"generate","difficulty":"Easy","meter":5,"from_measure":20,"to_measure":40,"like_measures":[9,12]}
+    builds a chart from the song's analysed rhythm, placing steps where official charts at that level would.
+    Everything but difficulty is optional; meter is the level the player asked for. adjust says what the player
+    wants changed, in words the generator turns into amounts that fit the level: steps, holds, jumps, jacks,
+    blue_notes (8th off-beats), sixteenths, mines: "more" / "fewer" / "none"; variety: "more" / "less" ("less" =
+    more repeated patterns); crossovers (also footswitches): "allow" / "avoid"; follow: which part of the music
+    the steps follow, "vocals" / "instruments" / "melody" (both) / "drums" / "mix" (from/to for one section).
+    Prefer adjust over style; a
+    style number only when the player gives one ("20% jumps"), e.g. "style":{"jumps":0.2}. Styles are kept
+    within what the chart's level can be.
+    base (only when building from another difficulty): a harder chart keeps every step of the easier base chart
+    and adds more, an easier chart keeps the steps of the harder one this level would have; both keep its arrows,
+    so motifs carry across difficulties. like_measures [a, b] (of like_difficulty, default the chart being
+    generated, read before it is replaced): new arrows move the way those measures do. Style values are SHARES OF
+    THE STEPS and the generator holds them: offbeats = 8th-note off-beats (blue arrows), sixteenths (yellow), jumps,
+    freezes, jacks (the same arrow again). density multiplies the level's usual step rate. repeat 0-1: measures
+    that sound alike reuse the rhythm; motif_repeat 0-1: they also reuse the arrows (low = new arrows on the same
+    rhythm; official charts rarely repeat a whole measure of arrows); mirror_repeats: share of reused arrows that
+    come back mirrored. variety 0-1 (default 0.5): higher avoids back-and-forth on two panels, overused panels and
+    repeated patterns harder. follow 0-1: how closely arrows copy like_measures / base / the player's recording.
+    crossovers: true allows crossovers and footswitches, false rules them out (default: by level). mines 0-1.
 {"do":"add","measure":20,"notes":"1 LR | 3 L~2"}
     adds arrows to a measure, keeping what is there (panels are only L, D, U, R; a jump is two letters like LR)
 {"do":"remove","measure":20,"notes":"2 D | 4 U"}
@@ -1182,11 +1929,21 @@ def apply_actions(project, current_diff, actions):
     """Run AI actions. Returns (log lines, current difficulty, extra text for the AI to see next turn)."""
     log, extra = [], []
     diff = current_diff
+    edits = ('generate', 'write', 'add', 'remove', 'clear', 'copy', 'repeat', 'fill_from', 'transform', 'set_meter', 'delete_chart')
     for act in actions or []:
         if not isinstance(act, dict):
             continue
         do = str(act.get('do', '')).lower()
         chart = project.chart(diff)
+        if do in edits:
+            try:
+                target = _norm_diff(act.get('difficulty')) if do in ('generate', 'delete_chart') and act.get('difficulty') else diff
+            except ValueError:
+                target = diff
+            if target in (getattr(project, 'locked', None) or []):
+                log.append('ignored %s: %s is kept as it is (the player locked it); ask them to unlock it in the editor '
+                           'if it should change' % (do, simfile.DIFF_NAMES.get(target, target)))
+                continue
         try:
             def rng_of(default_all=True):
                 last = max((chart.last_measure() if chart else 0), len((project.analysis or {}).get('grid') or []), 1)
@@ -1204,14 +1961,45 @@ def apply_actions(project, current_diff, actions):
                 log.append('switched to %s %d' % (simfile.DIFF_NAMES[d], chart.meter))
             elif do == 'generate':
                 d = _norm_diff(act.get('difficulty') or diff)
+                like = None
+                if act.get('like_measures'):
+                    lm = act['like_measures']
+                    la, lb = (int(lm[0]), int(lm[-1])) if isinstance(lm, (list, tuple)) else (int(lm), int(lm))
+                    src = project.chart(_norm_diff(act.get('like_difficulty') or d))
+                    like = [n.copy() for n in src.in_measures(min(la, lb), max(la, lb))] if src else []
+                    if not like:
+                        raise ValueError('like_measures %d-%d have no arrows to learn from' % (la, lb))
+                base, notes = None, []
+                if act.get('base'):
+                    bd = _norm_diff(act['base'])
+                    if bd == d:
+                        notes.append('built from scratch: base was the same difficulty')
+                    else:
+                        base = project.chart(bd)
+                        if base is None or not base.notes:
+                            raise ValueError('there is no %s chart to build from' % simfile.DIFF_NAMES[bd])
                 chart = project.get_or_add(d, act.get('meter'))
                 if act.get('meter'):
-                    chart.meter = int(act['meter'])
+                    chart.meter = max(1, min(19, int(act['meter'])))
                 diff = d
                 a = act.get('from_measure')
                 b = act.get('to_measure')
-                log.append(generate(project, chart, act.get('style') or {}, act.get('seed'),
-                                    int(a) if a else None, int(b) if b else None))
+                adj = act.get('adjust')
+                if adj and not isinstance(adj, dict):
+                    notes.append('could not read adjust %r (use {"holds": "more"})' % (adj,))
+                adj = adj if isinstance(adj, dict) else {}
+                style, unknown = resolve_style(chart.meter, act.get('style') if isinstance(act.get('style'), dict) else {},
+                                               adj, current_shares(chart, project.bpm))
+                style, held = clamp_style(chart.meter, style)
+                if unknown:
+                    notes.append('did not understand adjust %s' % ', '.join(unknown))
+                if held:
+                    notes.append('kept within level %d: %s' % (chart.meter, ', '.join(held)))
+                if adj:
+                    notes.insert(0, 'adjusted: %s' % ', '.join('%s %s' % kv for kv in adj.items()))
+                line = generate(project, chart, style, act.get('seed'), int(a) if a else None, int(b) if b else None,
+                                base=base, source=like)
+                log.append(line + ('; %s' % '; '.join(notes) if notes else ''))
             elif chart is None:
                 log.append('skipped %s: make a chart first' % do)
             elif do == 'write':
@@ -1337,7 +2125,7 @@ def apply_actions(project, current_diff, actions):
                 project.check_grid(chart)
             else:
                 log.append('unknown action "%s"' % do)
-        except (KeyError, ValueError, TypeError) as e:
+        except (KeyError, ValueError, TypeError, AttributeError, IndexError) as e:
             log.append('could not %s: %s' % (do or 'do that', e))
     return log, diff, '\n\n'.join(extra)
 

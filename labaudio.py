@@ -28,6 +28,7 @@ import chartsync
 import ddcplace
 import labbeat
 import labcues
+import labstems
 import simfile
 import wavestrip
 
@@ -237,17 +238,20 @@ def detect_tempo(env, dt, bass=None):
 # ---------------------------------------------------------------------------- per-frame cache
 
 CACHE_DIR = os.path.join(paths.DATA, 'lab-cache')
-FRAMES_VERSION = 1
-GRID_VERSION = 3            # bump when regrid() changes, so grids saved by older versions are read again
+FRAMES_VERSION = 2          # 2: music layers (labcues.layers)
+GRID_VERSION = 4            # bump when regrid() changes, so grids saved by older versions are read again
+SWING = 1.5                 # off-beat onsets this much stronger at 2/3 of the beat than at 1/2: a swung song
 _MEM = {}                   # cache key -> frames of the song opened last
 
 
 def _cache_key(path):
+    # separated stems or not is part of the key: installing Demucs later re-reads the song once
+    ver = '%d%s' % (FRAMES_VERSION, 's' if labstems.available() else '')
     try:
         st = os.stat(path)
-        sig = '%s|%d|%d|%d' % (os.path.abspath(path).lower(), st.st_size, int(st.st_mtime), FRAMES_VERSION)
+        sig = '%s|%d|%d|%s' % (os.path.abspath(path).lower(), st.st_size, int(st.st_mtime), ver)
     except OSError:
-        sig = '%s|%d' % (os.path.abspath(path).lower(), FRAMES_VERSION)
+        sig = '%s|%s' % (os.path.abspath(path).lower(), ver)
     return hashlib.sha1(sig.encode('utf-8')).hexdigest()
 
 
@@ -312,19 +316,57 @@ def _build_frames(music_path, status):
         if c:
             fr['cue_env'] = np.asarray(c['env'], np.float32)
             fr['held'] = np.array(c['held'] or np.zeros((0, 3)), np.float32).reshape(-1, 3)
+        # which layer of the music each onset belongs to: separated stems when Demucs is installed (vocals really
+        # are the voice), else the harmonic/percussive split (pitched vs struck)
+        lay, source = None, 'hpss'
+        if labstems.available():
+            lay = labstems.layers(music_path, status)
+            source = 'stems' if lay else 'hpss'
+        if lay is None:
+            status('Telling the vocals, melody and drums apart')
+            lay = labcues.layers(af, rate)
+        for name, env in (lay or {}).items():
+            fr['L_' + name] = env
+        fr['layer_source'] = source
     return fr
 
 
 _HALF = ('env', 'beat', 'sal', 'cue_env')          # stored as float16: plenty for scores in 0..20
 
 
+def _half(k):
+    return k in _HALF or k.startswith('L_')
+
+
 def _freeze(fr):
-    return {k: (np.asarray(v, np.float16) if k in _HALF else np.asarray(v))
+    return {k: (np.asarray(v, np.float16) if _half(k) else np.asarray(v))
             for k, v in fr.items() if k not in ('loud', 'pitch_class', 'pitch_strength', 'main_note', 'key')}
 
 
 def _thaw(fr):
-    return {k: (v.astype(np.float32) if k in _HALF else v.item() if v.ndim == 0 else v) for k, v in fr.items()}
+    return {k: (v.astype(np.float32) if _half(k) else v.item() if v.ndim == 0 else v) for k, v in fr.items()}
+
+
+def swing_of(fr, timing):
+    """How swung the song is: off-beat onsets (hits and notes) at 2/3 of the beat over those at 1/2. Straight songs
+    read 0.3-0.9; Everybody Wants to Rule the World (whose official chart puts 28% of its steps on triplets) 2.2."""
+    e = fr.get('L_perc')
+    h = fr.get('L_harm')
+    if e is None or h is None:
+        return 0.0
+    both = e + h
+    beats = _times(timing, np.arange(int(max(0.0, timing.beat_at(0.0))), int(timing.beat_at(fr['length'])) - 1))
+    beats = beats[beats > 0]
+    if len(beats) < 16:
+        return 0.0
+    spb = 60.0 / timing.bpms[0][1]
+    straight = float(labcues.layer_at(both, beats + spb / 2, 0.015).mean()) or 1e-6
+    return round(float(labcues.layer_at(both, beats + spb * 2 / 3, 0.015).mean()) / straight, 2)
+
+
+def _rank(x):
+    o = np.argsort(np.argsort(x, kind='stable'), kind='stable').astype(np.float32)
+    return o / max(1, len(x) - 1)
 
 
 # ---------------------------------------------------------------------------- the grid
@@ -369,7 +411,12 @@ def regrid(fr, timing, status=lambda s: None):
     env, dt, length = fr['env'], fr['dt'], fr['length']
     bpm, offset, shifts = timing_sig(timing)
     measures = max(1, int(np.ceil(max(0.0, timing.beat_at(length)) / 4.0)))
+    swing = swing_of(fr, timing)
     slot_beats = np.arange(measures * 16) / 4.0
+    if swing >= SWING:
+        # a swung song: its off-beats sound at 2/3 of the beat, so read (and later write) them there
+        k = np.arange(measures * 16) % 4
+        slot_beats = np.where(k == 2, np.floor(slot_beats) + 2.0 / 3.0, slot_beats)
     times = _times(timing, slot_beats)
     m_start = times[::16]
     m_end = np.append(m_start[1:], timing.time_at(measures * 4.0))
@@ -397,7 +444,13 @@ def regrid(fr, timing, status=lambda s: None):
     sample = _loudest_window(loud, 15.0) if loud is not None and len(loud) else max(0.0, length * 0.35)
     chroma = labcues.chroma_between(fr.get('pitch_class'), fr.get('pitch_strength'), wavestrip.PITCH_STEP, m_start, m_end)
     notes = fr.get('main_note')
+    lay = {}
+    for name in labcues.LAYERS:
+        env_l = fr.get('L_' + name)
+        if env_l is not None:
+            lay[name] = _rank(labcues.layer_at(env_l, times)).reshape(measures, 16).round(2).tolist()
     an = {'bpm': bpm, 'offset': offset, 'shifts': shifts, 'v': GRID_VERSION, 'length': round(length, 2), 'measures': measures,
+          'swing': swing, 'swung': bool(swing >= SWING), 'layers': lay, 'layer_source': str(fr.get('layer_source', 'hpss')),
           'grid': grid.round(3).tolist(), 'loudness': loudness.round(3).tolist(), 'same_as': same_as,
           'key': fr.get('key', ''), 'sample_start': round(sample, 2), 'chroma': chroma.round(2).tolist(),
           'pitch': _pitch_at(notes, times, measures) if notes is not None else []}

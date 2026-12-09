@@ -123,3 +123,59 @@ def chroma_between(pitch_class, strength, step, starts, ends):
             out[m] = np.bincount(pitch_class[a:b], weights=strength[a:b], minlength=12)[:12]
             out[m] /= out[m].sum() or 1.0
     return out
+
+
+# ---------------------------------------------------------------------------- layers of the music
+
+LAYERS = ('perc', 'kick', 'snare', 'hat', 'harm', 'vocal')
+_LAYER_BANDS = {'perc': (30, 11000, 'p'), 'kick': (30, 150, 'p'), 'snare': (150, 1000, 'p'), 'hat': (5000, 11000, 'p'),
+                'harm': (150, 4000, 'h'), 'vocal': (300, 3400, 'h')}
+
+
+def layers(a, rate=RATE):
+    """Onset envelopes at 100 Hz for each layer of the music, by the same harmonic/percussive split as cues():
+    perc (every hit), kick (30-150 Hz hits), snare (150-1000 Hz hits), hat (5-11 kHz hits), harm (pitched note
+    starts, 150-4000 Hz: voice, lead, chords) and vocal (pitched note starts in the voice's band, 300-3400 Hz).
+    Each is scaled so 1 is a strong onset for that layer in that song. On official DDR charts the 8th-note
+    off-beats follow the pitched layer (vocals and melody) and the 16ths follow the snare, so the placement
+    model reads these (labchart.slot_features)."""
+    a = np.asarray(a, np.float32)
+    if rate != RATE or len(a) < N_FFT * 4:
+        return None
+    k1 = int(11000 * N_FFT / RATE) + 1
+    frames = (len(a) - N_FFT) // HOP + 1
+    window = np.hanning(N_FFT).astype(np.float32)
+    view = sliding_window_view(a, N_FFT)[::HOP][:frames]
+    mag = np.empty((frames, k1), np.float32)
+    for s in range(0, frames, 2000):
+        mag[s:s + 2000] = np.abs(np.fft.rfft(view[s:s + 2000] * window, axis=1))[:, :k1]
+    harm = _median(mag, 17, axis=0)
+    perc = _median(mag, 17, axis=1)
+    hm = harm ** 2 / (harm ** 2 + perc ** 2 + 1e-12)
+    del harm, perc
+    out = {}
+    for name in LAYERS:
+        lo, hi, part = _LAYER_BANDS[name]
+        k0, kk = int(lo * N_FFT / RATE), int(hi * N_FFT / RATE) + 1
+        x = mag[:, k0:kk] * (hm[:, k0:kk] if part == 'h' else 1.0 - hm[:, k0:kk])
+        ref = float(np.percentile(x, 99)) or 1.0
+        lg = np.log1p(x * (100.0 / ref))
+        flux = np.zeros(frames, np.float32)
+        flux[2:] = np.maximum(0.0, lg[2:] - lg[:-2]).sum(axis=1)
+        flux = np.convolve(flux, np.array([0.25, 0.5, 0.25], np.float32), mode='same')
+        flux /= float(np.percentile(flux, 95)) or 1.0
+        out[name] = flux.astype(np.float32)
+    return out
+
+
+def layer_at(env, times, win=0.02):
+    """The highest value of a layer envelope from win before to win after each time."""
+    t = np.asarray(times, np.float64)
+    out = np.zeros(len(t), np.float32)
+    w = int(round(win * FPS))
+    base = np.round((t - CENTER) * FPS).astype(int)
+    for sh in range(-w, w + 1):
+        f = base + sh
+        ok = (f >= 0) & (f < len(env))
+        out[ok] = np.maximum(out[ok], env[f[ok]])
+    return out

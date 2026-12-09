@@ -135,3 +135,6 @@ The assistant is set in Design Mode (F1) > Lab: auto uses Claude Code when it is
 | L.2 | Ask the assistant for changes ("easier", "jumps on the chorus", "measure 20 feels awkward"). Did it do what you meant? | |
 | L.3 | Fix a few measures with the mouse. Is placing, dragging and deleting arrows quick? | |
 | L.4 | Playtest from the middle, then from the start. Does it feel like a real chart? | |
+| L.5 | Ask for "more variety", "add blue notes", "fewer jacks", "switches". Does the next chart really change that way? | |
+| L.6 | Make a Basic you like, then ask for the other levels to be built from it. Do the motifs carry up and down? | |
+| L.7 | Record a few measures (R), then F. Do the new measures move like yours? | |

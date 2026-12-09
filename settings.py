@@ -10,6 +10,11 @@ import paths
 DATA = paths.DATA
 PATH = paths.SETTINGS_PATH
 
+CLAUDE_MODELS = ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2']
+# a saved choice of an older model moves to the current model of the same kind
+MODEL_UPGRADE = {'claude-opus-5': 'claude-opus-5-5', 'claude-sonnet-5': 'claude-sonnet-5-5', 'claude-haiku-4-5': 'claude-haiku-5-5'}
+MODEL_KEYS = ('coach_claude_model', 'claude_code_model', 'lab_claude_model')
+
 # (key, default, section, label, step, min, max, help)   step None = on/off, list = choices
 FIELDS = [
     ('audio_offset_ms', 80, 'Timing', 'Judge offset (ms)', 5, -300, 300,
@@ -81,16 +86,17 @@ FIELDS = [
      'Song waveform scrolling up the left side with the arrows. Width = loudness, colour = pitch; shows BPM, pitch and key.'),
     ('coach', 'off', 'Coach', 'AI step coach', ['off', 'claude-code', 'claude', 'ollama'], None, None,
      'Optional. claude-code: your Claude plan through Claude Code. claude: API key. ollama: local model. Sends only run numbers.'),
-    ('coach_claude_model', 'claude-opus-5', 'Coach', 'Claude model', ['claude-opus-5', 'claude-sonnet-5', 'claude-haiku-4-5'], None, None,
-     'Opus 5 gives the most careful advice; Sonnet 5 and Haiku 4.5 are cheaper and faster.'),
+    ('coach_claude_model', 'claude-opus-5-5', 'Coach', 'Claude model', CLAUDE_MODELS, None, None,
+     'Opus 5.5 gives the most careful advice; Sonnet 5.5 and Haiku 5.5 are cheaper and faster; Fable 5.2 is the most capable and costs most.'),
     ('coach_auto', False, 'Coach', 'Ask the coach after every song', None, None, None,
      'Off: step Up (or press C) on the results screen to ask.'),
     ('lab_ai', 'auto', 'Lab', 'Lab mode assistant', ['auto', 'claude-code', 'claude', 'ollama', 'built-in'], None, None,
      'auto: Claude Code (your Claude plan) if installed, else the Claude API if a key is set, else Ollama, else built-in.'),
-    ('claude_code_model', 'claude-sonnet-5', 'Lab', 'Claude Code model', ['claude-sonnet-5', 'claude-opus-5', 'claude-haiku-4-5'], None, None,
-     'Lab mode and the coach through Claude Code. Counts toward your Claude plan usage; no API credits.'),
-    ('lab_claude_model', 'claude-opus-5', 'Lab', 'Lab Claude API model', ['claude-opus-5', 'claude-sonnet-5', 'claude-haiku-4-5'], None, None,
-     'Opus 5 edits charts most carefully; Sonnet 5 and Haiku 4.5 answer faster and cost less.'),
+    ('claude_code_model', 'claude-opus-5-5', 'Lab', 'Claude Code model', CLAUDE_MODELS, None, None,
+     'Lab mode and the coach through Claude Code. Counts toward your Claude plan usage; no API credits. Opus 5.5 edits '
+     'charts most carefully; Sonnet 5.5 and Haiku 5.5 use less of the plan.'),
+    ('lab_claude_model', 'claude-opus-5-5', 'Lab', 'Lab Claude API model', CLAUDE_MODELS, None, None,
+     'Opus 5.5 edits charts most carefully; Sonnet 5.5 and Haiku 5.5 answer faster and cost less; Fable 5.2 is the most capable and costs most.'),
     ('lab_clap', True, 'Lab', 'Clap on arrows while previewing', None, None, None, 'Assist tick in the Lab editor (K toggles).'),
     ('lab_lyrics', 'online', 'Lab', 'Timed lyrics for Lab songs', ['online', 'files only', 'off'], None, None,
      'online: look songs up on lrclib.net (sends artist, title and length) and keep them as lyrics.lrc. '
@@ -191,6 +197,8 @@ class Settings:
             with open(PATH, encoding='utf-8') as f:
                 data = json.load(f)
             for k, v in data.items():
+                if k in MODEL_KEYS:
+                    v = MODEL_UPGRADE.get(v, v) if v in CLAUDE_MODELS or v in MODEL_UPGRADE else self.machine.get(k, v)
                 if k in self.machine:
                     self.machine[k] = v
                 elif k in EXTRA_DEFAULTS:

@@ -45,7 +45,8 @@ MINIMAP_X, MINIMAP_W = 1206, 62
 CHAT_W = 420
 QUICK = [('Make a chart', 'Make a starting chart for the open difficulty that fits this song.'),
          ('Easier', 'Make this chart a bit easier.'), ('Harder', 'Make this chart a bit harder.'),
-         ('More freezes', 'Add freeze arrows where the music holds long notes.')]
+         ('More freezes', 'Add freeze arrows where the music holds long notes.'),
+         ('More variety', 'The steps feel repetitive: make this chart more varied at the same level.')]
 
 
 def _wrap(text, size, width, bold=False):
@@ -244,6 +245,7 @@ class LabScreen:
             # below re-reads it; the sound is the same)
             if labaudio.fix_audio_start(p.music_path(), os.path.join(p.folder, p.video) if p.video else None):
                 self.app.toast('Song file restamped so playing from the middle lands on time')
+        self.check_signin()
         if p.analysis and not p.ensure_grid():
             self.reanalyse()             # an older project, or the chart file's timing changed: read the grid again
         elif p.analysis and ('ddc' not in p.analysis or 'notes' not in p.analysis) and ddcplace.available():
@@ -462,13 +464,16 @@ class LabScreen:
             self._restore(self.redo_stack.pop())
             self.app.toast('Redo')
 
-    def save(self):
+    def save(self, reason='edit'):
+        """True when the song was written (a failure says why in a toast)."""
         try:
-            self.project.save()
+            self.project.save(reason)
             self.dirty = False
             self.saved_at = time.perf_counter()
+            return True
         except OSError as e:
             self.app.toast('Could not save: %s' % e)
+            return False
 
     def total_ticks(self):
         an = self.project.analysis or {}
@@ -538,8 +543,8 @@ class LabScreen:
             elif k == pygame.K_y:
                 self.redo()
             elif k == pygame.K_s:
-                self.save()
-                self.app.toast('Saved to Songs/Rave Lab')
+                if self.save():
+                    self.app.toast('Saved to Songs/Rave Lab')
             elif k == pygame.K_a and self.chart():
                 self.sel = set(self.chart().notes)
             elif k in (pygame.K_c, pygame.K_x):
@@ -830,6 +835,14 @@ class LabScreen:
         self.sel = set(placed)
         self.app.toast('Recorded %d steps in measures %d-%d. F: fill the rest of the song in this style' % (len(placed), a, b))
 
+    def variety(self, c):
+        """labchart.chart_variety of the open chart, cached until the arrows change."""
+        key = (self.diff, len(c.notes), sum(n.tick * 4 + n.col for n in c.notes))
+        cached = getattr(self, '_variety', (None, None))
+        if cached[0] != key:
+            self._variety = (key, labchart.chart_variety(c.notes))
+        return self._variety[1]
+
     def feet(self):
         """Pattern analysis of the open chart (labfeet), cached until the arrows change."""
         c = self.chart()
@@ -1012,13 +1025,116 @@ class LabScreen:
         p.check_grid(self.chart())                      # the assistant sees the chart measured against the music
         ctx = labai.context_block(p, self.diff, self.cursor // MEASURE + 1, self.sel_measures(), [r for r in runs if r],
                                   player=player, sync=p.sync)
+        c = self.chart()
+        asked = text
+        if auto:                                         # a follow-up turn still answers the player's last request
+            asked = next((m['text'] for m in reversed(p.chat[:-1]) if m.get('role') == 'user' and not m.get('auto')), text)
         self.chat_req = labai.ChatRequest(self.app.cfg.lab_ai, self.app.cfg.lab_claude_model, p.chat[:-1], ctx, text,
-                                          self.app.cfg.claude_code_model)
+                                          self.app.cfg.claude_code_model,
+                                          open_chart=(self.diff, c.meter if c else labchart.DEFAULT_METER.get(self.diff, 5)),
+                                          intent_text=asked)
         self.chat_scroll = 0
+
+    def toggle_keep(self):
+        p = self.project
+        if self.diff in p.locked:
+            p.locked.remove(self.diff)
+            self.app.toast('%s unlocked: the assistant may change it again' % simfile.DIFF_NAMES[self.diff])
+        else:
+            p.locked.append(self.diff)
+            self.app.toast('%s kept: the assistant will leave it as it is' % simfile.DIFF_NAMES[self.diff])
+        self.save('keep / unlock')
+
+    def open_versions(self):
+        self.versions_list = self.project.versions()
+        self.versions_open = True
+        if not self.versions_list:
+            self.app.toast('No earlier versions yet: one is kept every time the chart or its timing changes')
+
+    def restore_version(self, v):
+        self.checkpoint()
+        self.project.restore(v['path'])
+        if self.diff not in [c.diff for c in self.project.charts] and self.project.charts:
+            self.diff = self.project.charts[0].diff
+        self.sel = set()
+        self.reanalyse()
+        self.save('restored the version from %s' % v['time'])
+        self.versions_open = False
+        self.app.toast('Restored the version from %s (the one you had is in Versions too)' % v['time'])
+
+    def draw_versions(self, surf):
+        """The song's earlier versions, newest first, each with Restore."""
+        box = pygame.Rect(u(120), u(70), gfx.W - u(240), gfx.H - u(140))
+        self.buttons.append((pygame.Rect(0, 0, gfx.W, gfx.H), lambda: None))     # clicks stay in the panel
+        surf.blit(self.app.shade(170), (0, 0))
+        pygame.draw.rect(surf, (12, 16, 34), box, border_radius=u(10))
+        pygame.draw.rect(surf, PINK, box, max(1, u(2)), border_radius=u(10))
+        gfx.blit_text(surf, 'VERSIONS  %s' % self.project.title[:60], 18, (box.x + u(16), box.y + u(12)), PINK, True)
+        gfx.blit_text(surf, 'A version is kept whenever the charts or the timing change (the assistant, a restore, a timing '
+                            'change, or every 10 minutes of editing). Restoring keeps the current one too.',
+                      12, (box.x + u(16), box.y + u(40)), COLORS['dim'], max_w=box.w - u(32))
+        self.button(surf, pygame.Rect(box.right - u(96), box.y + u(10), u(82), u(28)), 'Close',
+                    lambda: setattr(self, 'versions_open', False), size=13)
+        y = box.y + u(70)
+        for v in (getattr(self, 'versions_list', None) or [])[:14]:
+            row = pygame.Rect(box.x + u(12), y, box.w - u(24), u(34))
+            pygame.draw.rect(surf, (24, 30, 58), row, border_radius=u(6))
+            gfx.blit_text(surf, '%s%s' % (v['time'], '  (pinned)' if v['pinned'] else ''), 12, (row.x + u(10), row.y + u(3)), COLORS['text'], True)
+            gfx.blit_text(surf, v['reason'][:110], 11, (row.x + u(250), row.y + u(3)), COLORS['dim'], max_w=row.w - u(360))
+            gfx.blit_text(surf, v['summary'][:150], 11, (row.x + u(10), row.y + u(18)), MINT, max_w=row.w - u(110))
+            self.button(surf, pygame.Rect(row.right - u(92), row.y + u(4), u(84), u(26)), 'Restore',
+                        lambda v=v: self.restore_version(v), size=12, color=PINK)
+            y += u(38)
+            if y > box.bottom - u(40):
+                break
+
+    def check_signin(self):
+        """Is Claude Code signed in? A local status check (nothing is sent), in the background, when the assistant
+        would use Claude Code: the Sign in button shows before a request has to fail."""
+        import claudecode
+        if self.app.cfg.lab_ai not in ('claude-code', 'auto') or not claudecode.installed():
+            return
+
+        def work():
+            # only ever shows the button: a stored sign-in can read as fine while the server refuses it, so hiding it
+            # is left to a reply that worked (_finish_chat) or a sign-in seen to happen (claude_login)
+            if claudecode.signed_in() is False:
+                self.signed_out = True
+        threading.Thread(target=work, daemon=True).start()
+
+    def claude_login(self):
+        import claudecode
+        if getattr(self, 'signin_watch', None):
+            self.app.toast('The Claude sign-in is already open: finish it in your browser')
+            return
+
+        def watch():
+            # opens the sign-in, then keeps the button until a sign-in is seen to happen (the stored sign-in written
+            # anew, or signed out turning into signed in), up to 10 minutes; a reply that works clears it too
+            try:
+                before, stamp0 = claudecode.auth_state()
+                ok, msg = claudecode.open_login_window()
+                self.app.toast(msg)
+                if not ok:
+                    return
+                for _ in range(200):
+                    time.sleep(3)
+                    now, stamp = claudecode.auth_state()
+                    if now is True and (before is False or (stamp is not None and stamp != stamp0)):
+                        self.signed_out = False
+                        self.app.toast('Signed in to Claude Code: ask again')
+                        return
+                    if now is False:
+                        before = False
+            finally:
+                self.signin_watch = None
+        self.signin_watch = threading.Thread(target=watch, daemon=True)
+        self.signin_watch.start()
 
     def _finish_chat(self):
         req, self.chat_req = self.chat_req, None
         p = self.project
+        self.signed_out = req.signed_out
         if req.error:
             p.chat.append({'role': 'error', 'text': req.error, 'by': req.label})
             return
@@ -1027,12 +1143,14 @@ class LabScreen:
             self.checkpoint()
             log, self.diff, extra = labchart.apply_actions(p, self.diff, req.actions)
             self.sel = set()
+        if req.notes:
+            log = ['from your words: %s' % '; '.join(req.notes)] + log
         p.chat.append({'role': 'assistant', 'text': req.say or '(no reply text)', 'log': log, 'by': req.label,
                        'time': time.strftime('%Y-%m-%d %H:%M:%S')})
         self.chat_scroll = 0
         if req.actions:
             self.check_due = time.perf_counter() + 0.5
-            self.save()
+            self.save('the assistant: %s' % ((log[0] if log else req.say) or '')[:120])
         failed = [x for x in log if x.startswith(('could not', 'unknown action', 'skipped'))]
         if (failed or extra) and self.chat_retry < 1 and req.label != 'built-in generator':
             self.chat_retry += 1
@@ -1397,6 +1515,8 @@ class LabScreen:
             self.draw_list(surf)
         else:
             self.draw_editor(surf)
+            if getattr(self, 'versions_open', False):
+                self.draw_versions(surf)
         if self.job and not self.job.done:
             box = pygame.Rect(gfx.W // 2 - u(260), gfx.H // 2 - u(50), u(520), u(100))
             surf.blit(self.app.shade(150), (0, 0))
@@ -1470,36 +1590,62 @@ class LabScreen:
         self.draw_inspector(surf, p, c)
         self.draw_minimap(surf, p, c)
 
-    def draw_topbar(self, surf, p, c):
-        pygame.draw.rect(surf, (16, 19, 38), (0, 0, gfx.W, u(56)))
-        self.button(surf, pygame.Rect(u(12), u(10), u(70), u(36)), '< Songs', self.close_editor, size=14)
-        gfx.blit_text(surf, p.title, 20, (u(94), u(8)), COLORS['text'], True, max_w=u(330))
-        sub = '%s%.2f BPM  ·  %s' % (p.artist + '  ·  ' if p.artist else '', p.bpm,
-                                     'unsaved' if self.dirty else 'saved')
-        gfx.blit_text(surf, sub, 13, (u(94), u(34)), COLORS['dim'], max_w=u(330))
-        x = u(FIELD_X - 10)
+    def topbar_layout(self, p):
+        """The top bar's buttons as [(rect, label, fn, options)] and the room left for the song title, fitted to the
+        screen: full size when there is room, then snug to their labels, then smaller labels, then starting further
+        left (the title gets less room). Every button stays on screen, whatever the window's shape."""
+        rec = self.recording is not None
+        items = []                      # (label, fn, options, design width, gap before)
         for d in DIFFS:
             ch = p.chart(d)
             label = '%s %s' % ({'Beginner': 'BEG', 'Easy': 'BASIC', 'Medium': 'DIFF', 'Hard': 'EXPERT', 'Challenge': 'CHAL'}[d],
                                ch.meter if ch else '+')
-            r = pygame.Rect(x, u(10), u(78), u(36))
-            self.button(surf, r, label, lambda d=d: self.set_diff(d), active=d == self.diff, size=14, color=COLORS[d])
-            x += u(84)
-        x += u(12)
-        self.button(surf, pygame.Rect(x, u(10), u(88), u(36)), 'Stop' if self.playing else 'Play', self.toggle_play,
-                    active=self.playing, size=15, color=MINT)
-        x += u(94)
-        self.button(surf, pygame.Rect(x, u(10), u(96), u(36)), 'Playtest', self.playtest, size=15, color=PINK)
-        x += u(102)
-        rec = self.recording is not None
-        self.button(surf, pygame.Rect(x, u(10), u(84), u(36)), '● REC' if rec else 'Record', self.start_record,
-                    active=rec, size=15, color=(255, 90, 90))
-        x += u(90)
-        self.button(surf, pygame.Rect(x, u(10), u(62), u(36)), 'Undo', self.undo, size=14, enabled=bool(self.undo_stack))
-        x += u(68)
-        self.button(surf, pygame.Rect(x, u(10), u(62), u(36)), 'Redo', self.redo, size=14, enabled=bool(self.redo_stack))
-        x += u(68)
-        self.button(surf, pygame.Rect(x, u(10), u(62), u(36)), 'Save', lambda: (self.save(), self.app.toast('Saved')), size=14)
+            items.append((label, lambda d=d: self.set_diff(d), dict(active=d == self.diff, size=14, color=COLORS[d]), 78, 6))
+        items += [('Stop' if self.playing else 'Play', self.toggle_play, dict(active=self.playing, size=15, color=MINT), 88, 18),
+                  ('Playtest', self.playtest, dict(size=15, color=PINK), 96, 6),
+                  ('● REC' if rec else 'Record', self.start_record, dict(active=rec, size=15, color=(255, 90, 90)), 84, 6),
+                  ('Undo', self.undo, dict(size=14, enabled=bool(self.undo_stack)), 62, 6),
+                  ('Redo', self.redo, dict(size=14, enabled=bool(self.redo_stack)), 62, 6),
+                  ('Save', lambda: self.save() and self.app.toast('Saved'), dict(size=14), 62, 6)]
+        # the widest label each button can show, so a label changing (Play/Stop, a level 9 -> 10) moves nothing
+        widest = [('%s 88' % lab.split(' ')[0]) if i < len(DIFFS) else
+                  {'Play': 'Stop', 'Stop': 'Stop'}.get(lab) or ('Record' if lab in ('Record', '● REC') else lab)
+                  for i, (lab, _, _, _, _) in enumerate(items)]
+        alt = {'Record': '● REC', 'Stop': 'Play'}
+        right = gfx.W - u(10)
+        start = u(FIELD_X - 10)
+        for snug, smaller in ((False, 0), (True, 0), (True, 1), (True, 2)):
+            widths, sizes = [], []
+            for (label, fn, opt, w, gap), wide in zip(items, widest):
+                size = opt['size'] - smaller
+                tw = max(gfx.text(t, size, None, True).get_width() for t in (wide, alt.get(wide, wide), label)) + u(16)
+                widths.append(tw if snug else max(tw, u(w)))
+                sizes.append(size)
+            gaps = [u(g) if i else 0 for i, (_, _, _, _, g) in enumerate(items)]
+            if snug:
+                gaps = [min(g, u(4)) if g <= u(6) else u(10) for g in gaps]
+            need = sum(widths) + sum(gaps)
+            if start + need <= right:
+                break
+        start = max(u(250), min(start, right - need))
+        out, x = [], start
+        for (label, fn, opt, _, _), w, size, gap in zip(items, widths, sizes, gaps):
+            x += gap
+            out.append((pygame.Rect(x, u(10), w, u(36)), label, fn, dict(opt, size=size)))
+            x += w
+        return out, start - u(94) - u(12)
+
+    def draw_topbar(self, surf, p, c):
+        pygame.draw.rect(surf, (16, 19, 38), (0, 0, gfx.W, u(56)))
+        self.button(surf, pygame.Rect(u(12), u(10), u(70), u(36)), '< Songs', self.close_editor, size=14)
+        bar, room = self.topbar_layout(p)
+        room = min(u(330), room)
+        gfx.blit_text(surf, p.title, 20, (u(94), u(8)), COLORS['text'], True, max_w=room)
+        sub = '%s%.2f BPM  ·  %s' % (p.artist + '  ·  ' if p.artist else '', p.bpm,
+                                     'unsaved' if self.dirty else 'saved')
+        gfx.blit_text(surf, sub, 13, (u(94), u(34)), COLORS['dim'], max_w=room)
+        for rect, label, fn, opt in bar:
+            self.button(surf, rect, label, fn, **opt)
 
     def _input_rect(self):
         r = self._chat_rect()
@@ -1517,10 +1663,17 @@ class LabScreen:
         br = pygame.Rect(r.right - u(150), r.y + u(8), u(140), u(26))
         self.button(surf, br, 'AI: %s' % setting, lambda: self.app.cfg.set('lab_ai', opts[(opts.index(setting) + 1) % len(opts)]
                                                                             if setting in opts else 'auto'), size=13, color=PINK)
-        # quick requests
+        if getattr(self, 'signed_out', False):
+            # between the title and the AI button
+            x0 = r.x + u(14) + gfx.text('LAB ASSISTANT', 17, None, True).get_width() + u(8)
+            label = 'Sign in to Claude' if br.x - u(6) - x0 >= gfx.text('Sign in to Claude', 12, None, True).get_width() + u(14) else 'Sign in'
+            self.button(surf, pygame.Rect(x0, r.y + u(8), br.x - u(6) - x0, u(26)), label, self.claude_login, size=12, color=PINK)
+        # quick requests (wrapping onto a second row when they don't fit)
         qx, qy = r.x + u(10), r.y + u(42)
         for label, prompt in QUICK:
             w = gfx.text(label, 13, None, True).get_width() + u(18)
+            if qx + w > r.right - u(10) and qx > r.x + u(10):
+                qx, qy = r.x + u(10), qy + u(30)
             self.button(surf, pygame.Rect(qx, qy, w, u(26)), label, lambda pr=prompt: self.send_chat(pr), size=13, color=MINT)
             qx += w + u(6)
         # messages, newest at the bottom
@@ -1802,6 +1955,11 @@ class LabScreen:
         row_buttons([('Add video' if not p.video else 'Change video', lambda: self.add_video(), False)])
 
         head('CHART  %s' % simfile.DIFF_NAMES[self.diff])
+        kept = self.diff in (p.locked or [])
+        row_buttons([('Kept ✓' if kept else 'Keep', self.toggle_keep, kept), ('Versions…', self.open_versions, False)])
+        if kept:
+            gfx.blit_text(surf, 'the assistant leaves this chart as it is', 11, (x, y - u(3)), MINT, max_w=w)
+            y += u(14)
         meter = c.meter if c else labchart.DEFAULT_METER[self.diff]
         row_buttons([('-', lambda: self.set_meter(-1), False), ('level %d' % meter, lambda: None, False), ('+', lambda: self.set_meter(1), False)])
         st = c.stats(p.bpm) if c else {'steps': 0}
@@ -1813,6 +1971,14 @@ class LabScreen:
         for line in lines:
             gfx.blit_text(surf, line, 12, (x, y), COLORS['text'], max_w=w)
             y += u(17)
+        if c and st['steps']:
+            v = self.variety(c)
+            if v:
+                o = labchart.official_variety(c.meter)
+                dull = v['arrow repeat%'] > o['arrow repeat%'] + 15 or v['two-panel%'] > o['two-panel%'] + 15
+                gfx.blit_text(surf, 'arrows repeat %d%% of measures (official %d%%)  jacks %d%% (%d%%)' % (
+                    v['arrow repeat%'], o['arrow repeat%'], v['jack%'], o['jack%']), 11, (x, y), PINK if dull else COLORS['dim'], max_w=w)
+                y += u(15)
         feet = self.feet()
         if feet and feet[0]['counts']:
             shown = [(k, v) for k, v in sorted(feet[0]['counts'].items(), key=lambda kv: -kv[1])
