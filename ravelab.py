@@ -35,7 +35,7 @@ from gameplay import GRADES, Gameplay  # noqa: E402
 from gfx import COLORS, u  # noqa: E402
 from select_screen import SelectScreen  # noqa: E402
 
-VERSION = '1.1.0'
+VERSION = '1.2.0'
 ARROW_KEYS = {pygame.K_LEFT: 'left', pygame.K_DOWN: 'down', pygame.K_UP: 'up', pygame.K_RIGHT: 'right',
               pygame.K_KP4: 'left', pygame.K_KP2: 'down', pygame.K_KP8: 'up', pygame.K_KP6: 'right',
               pygame.K_RETURN: 'start', pygame.K_KP_ENTER: 'start', pygame.K_ESCAPE: 'back', pygame.K_BACKSPACE: 'back'}
