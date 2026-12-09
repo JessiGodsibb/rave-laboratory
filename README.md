@@ -106,11 +106,14 @@ python ravelab.py
 
 ### Where are my songs
 
-The game looks for OutFox in the folders above its own, then in Steam libraries and the usual install locations.
-A `Songs` folder next to the game (`Rave Laboratory/Songs`) comes first: if it has songs in it, the game uses it
-instead of OutFox's library. With no OutFox at all the game creates that folder for you; put songs in it as
-`Songs/<Group>/<Song>/` (each with an `.sm` or `.ssc`), and Lab imports go to `Songs/Rave Lab/`. Delete or rename the
-folder to go back to OutFox's own `Songs`.
+The game picks its song folder in this order:
+
+1. A `Songs` folder next to the game (`Rave Laboratory/Songs`), if it has songs in it. The game then uses it instead
+   of OutFox's library. Songs go in as `Songs/<Group>/<Song>/`, each with an `.sm` or `.ssc`, and Lab imports go to
+   `Songs/Rave Lab/`. Delete or rename the folder to go back to OutFox's own `Songs`.
+2. Your OutFox install: the folders above the game's own, then Steam libraries and the usual install locations.
+3. With no OutFox at all, the game creates that `Songs` folder for you, and Lab mode still works.
+
 If it says "No songs found", point it at your OutFox folder once:
 
 ```bash
@@ -191,7 +194,7 @@ and the chat log says when something was held back and when a chart's step rate 
 The coach: on the results screen press Up (or C) for three tips based on your run's numbers.
 
 Lab mode (Who's playing? > Lab mode): drop a song or music video on the window. The game copies it to
-`Songs/Rave Lab/`, finds the BPM and beat grid, and the assistant makes a first chart. Then ask for changes in the
+`Songs/Rave Lab/` (a video keeps its picture as the background; trim any intro first so it starts with the music), finds the BPM and beat grid, and the assistant makes a first chart. Then ask for changes in the
 chat, or edit with the mouse: click to place an arrow, drag down for a freeze, right-click to delete, double-click to
 change type. Press P to playtest from the cursor. Saved charts appear in the song list and in OutFox.
 
@@ -230,6 +233,10 @@ In the editor:
   [LRCLIB](https://lrclib.net) (sends only artist, title and length; kept as `lyrics.lrc`, which you can edit).
   F1 > Lab > Timed lyrics turns the lookup off.
 - **Held notes** (green bars on the ruler) are where freezes fit; the generator uses them too.
+- **Music layers** (optional): with PyTorch and [Demucs](https://github.com/facebookresearch/demucs) installed
+  (`pip install torch torchaudio demucs`, about 3 GB, not in the packages), the Lab splits each song into vocals,
+  drums, bass and other instruments, so note and held-note detection knows which layer an onset comes from. Without
+  them it uses a pitched/struck split instead, which cannot tell a voice from a violin.
 - **Record (R)**: after a count-in the song plays and every step on the pad becomes an arrow; hold a panel for a
   freeze. **F** then keeps what you stepped, copies it to every place that part of the song comes back and fills the
   empty measures in the same style (Shift+F refills every measure you didn't record).
