@@ -6,3 +6,4 @@ dist-frozen/
 .venv/
 __pycache__/
 *.pyc
+/Songs/

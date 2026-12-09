@@ -107,6 +107,10 @@ python ravelab.py
 ### Where are my songs
 
 The game looks for OutFox in the folders above its own, then in Steam libraries and the usual install locations.
+A `Songs` folder next to the game (`Rave Laboratory/Songs`) comes first: if it has songs in it, the game uses it
+instead of OutFox's library. With no OutFox at all the game creates that folder for you; put songs in it as
+`Songs/<Group>/<Song>/` (each with an `.sm` or `.ssc`), and Lab imports go to `Songs/Rave Lab/`. Delete or rename the
+folder to go back to OutFox's own `Songs`.
 If it says "No songs found", point it at your OutFox folder once:
 
 ```bash

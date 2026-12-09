@@ -5,7 +5,8 @@ Rave Laboratory reads songs from a Project OutFox (or StepMania) install. It loo
   1. "outfox_dir" in data/settings.json (set it by hand, or run with --outfox "C:/path/to/OutFox")
   2. the folders above this one (the usual case: this folder sits inside the OutFox folder)
   3. the usual install places on this operating system, including Steam libraries
-  4. a Songs folder next to this file (Lab mode still works with no OutFox at all)
+  4. a Songs folder next to this file (Lab mode still works with no OutFox at all). If that folder has songs in
+     it, it is used instead of OutFox's Songs; delete or rename it to go back to OutFox's library.
 
 Works the same from source and from a PyInstaller build (data/ stays next to the executable).
 """
@@ -109,7 +110,7 @@ def find_outfox():
         return os.path.abspath(os.path.expanduser(chosen))
     here = APP_DIR
     for _ in range(4):
-        if looks_like_outfox(here):
+        if here != APP_DIR and looks_like_outfox(here):    # our own Songs/ + data/ must not look like an install
             return here
         parent = os.path.dirname(here)
         if parent == here:
@@ -135,11 +136,29 @@ def _user_data_dir(game):
 
 
 GAME = find_outfox()
-SONGS = os.path.join(GAME, 'Songs') if GAME else os.path.join(APP_DIR, 'Songs')
+LOCAL_SONGS = os.path.join(APP_DIR, 'Songs')
+
+
+def _has_songs(folder):
+    try:
+        return any(e.is_dir() for e in os.scandir(folder))
+    except OSError:
+        return False
+
+
+# A Songs folder next to the program wins when it holds anything (so the game can run on its own, without OutFox's
+# library); otherwise OutFox's Songs, otherwise the (empty) local one.
+SONGS = LOCAL_SONGS if (not GAME or _has_songs(LOCAL_SONGS)) else os.path.join(GAME, 'Songs')
 USER = _user_data_dir(GAME)
 SAVE = os.path.join(USER, 'Save')
 OUTFOX_CACHE = os.path.join(USER, 'Cache', 'Songs')
 LAB_DIR = os.path.join(SONGS, LAB_GROUP)
+if SONGS == LOCAL_SONGS:
+    # make our own Songs folder (next to the program) so there is a place to drop songs
+    try:
+        os.makedirs(SONGS, exist_ok=True)
+    except OSError:
+        pass
 PREFERENCES = os.path.join(SAVE, 'Preferences.ini')
 KEYMAPS = os.path.join(SAVE, 'Keymaps.ini')
 LOCAL_PROFILES = os.path.join(SAVE, 'LocalProfiles')
