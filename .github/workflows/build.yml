@@ -40,7 +40,7 @@ jobs:
         include:
           - os: windows-latest
             file: windows-x64.zip
-            run: cmd /c "Rave Laboratory (console).bat" --selftest
+            run: ./Rave\ Laboratory\ \(console\).bat --selftest < /dev/null | tr -d '\r' | tee selftest.log && grep -qx ok selftest.log
           - os: macos-latest
             file: macos-apple-silicon.tar.gz
             run: ./Rave\ Laboratory.command --selftest
@@ -57,7 +57,10 @@ jobs:
         shell: bash
         run: |
           f=$(ls dist/*-${{ matrix.file }})
-          case "$f" in *.zip) unzip -q "$f";; *) tar xzf "$f";; esac
+          case "$f" in
+            *.zip) "$SYSTEMROOT/System32/tar.exe" -xf "$f";;     # the Windows image has no unzip
+            *) tar xzf "$f";;
+          esac
       - name: launch
         shell: bash
         working-directory: Rave Laboratory
