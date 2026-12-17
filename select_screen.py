@@ -637,7 +637,7 @@ class SelectScreen:
             if cst:
                 gfx.blit_text(surf, str(cst['sensory']), 19, (cols[2], row.centery), sensory_color(cst['sensory']), True, 'center')
             best = app.scores.best(e['rel'], '%s|%s' % (d, desc))
-            if best:
+            if best and 'score' in best:
                 gfx.blit_text(surf, '%s  %s' % (best.get('grade', ''), '{:,}'.format(best.get('score', 0))), 15,
                               (cols[3], row.centery), COLORS['accent'] if best.get('lamp_rank', 0) >= 3 else COLORS['dim'], False, 'midright')
             y += u(30)

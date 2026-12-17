@@ -182,8 +182,10 @@ class ScoreBook:
     def record(self, rel, chart_key, result, run_detail):
         k = rel + '#' + chart_key
         prev = self.data['best'].get(k)
-        is_best = not prev or result['score'] > prev['score']
         entry = dict(prev or {})
+        if prev and 'score' not in prev:     # imported from OutFox with a play count but no saved result
+            prev = None
+        is_best = not prev or result['score'] > prev['score']
         if is_best:
             entry.update({kk: result[kk] for kk in ('score', 'grade', 'ex')}, date=time.strftime('%Y-%m-%d'))
         if result['lamp_rank'] > entry.get('lamp_rank', -1):
