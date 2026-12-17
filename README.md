@@ -109,7 +109,8 @@ python ravelab.py
 The game picks its song folder in this order:
 
 1. A `Songs` folder next to the game (`Rave Laboratory/Songs`), if it has songs in it. The game then uses it instead
-   of OutFox's library. Songs go in as `Songs/<Group>/<Song>/`, each with an `.sm` or `.ssc`, and Lab imports go to
+   of OutFox's library. Songs go in as `Songs/<Group>/<Song>/`, each with an `.sm` or `.ssc` (a song folder put straight into `Songs/` is
+   listed under *My Songs*), and Lab imports go to
    `Songs/Rave Lab/`. Delete or rename the folder to go back to OutFox's own `Songs`.
 2. Your OutFox install: the folders above the game's own, then Steam libraries and the usual install locations.
 3. With no OutFox at all, the game creates that `Songs` folder for you, and Lab mode still works.

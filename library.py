@@ -14,6 +14,7 @@ DATA = paths.DATA
 CACHE = os.path.join(DATA, 'library-cache.json')
 SCORES = os.path.join(DATA, 'scores.json')
 RUNS = os.path.join(DATA, 'runs')
+LOOSE_GROUP = 'My Songs'   # group assumed for a song folder that sits directly in Songs/
 CACHE_VERSION = 5   # 5: entries carry their folder ('dir'), extra song roots. 4: warps, DWI 24ths, song length
 
 
@@ -74,6 +75,12 @@ class Library:
             for g in groups:
                 gp = os.path.join(root, g)
                 if not os.path.isdir(gp):
+                    continue
+                if simfile.pick_simfile(gp):    # a song put straight into Songs/, with no group folder
+                    rel = LOOSE_GROUP + '/' + g
+                    if rel not in seen:
+                        seen.add(rel)
+                        folders.append((LOOSE_GROUP, g, gp))
                     continue
                 try:
                     names = sorted(os.listdir(gp), key=str.lower)
